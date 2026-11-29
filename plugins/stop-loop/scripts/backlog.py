@@ -14,6 +14,7 @@
 import datetime as dt
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -64,8 +65,11 @@ def leftovers(project, issue_id):
     return (worktree if has_wt else None), (branch if has_br else None)
 
 
-def set_status(path, value):
-    """머리말의 `상태:` 줄만 바꾼다. 나머지는 손대지 않는다."""
+NOT_PUSHED = "원격에 못 올림 — "
+
+
+def set_status(path, value, notes=None):
+    """머리말의 `상태:` 줄만 바꾼다. 나머지는 손대지 않는다. 원격에 못 올렸으면 `notes` 에 까닭을 넣는다."""
     with open(path, encoding="utf-8") as f:
         lines = f.read().splitlines(True)
     for i, line in enumerate(lines[1:], 1):
@@ -78,12 +82,53 @@ def set_status(path, value):
         return False
     with open(path, "w", encoding="utf-8") as f:
         f.writelines(lines)
-    runner.card_push(path)            # 고침을 원격 기준 가지에 올린다 — 실패해도 여기서 멈추지 않는다
+    pushed = runner.card_push(path)   # 고침을 원격 기준 가지에 올린다 — 실패해도 여기서 멈추지 않는다
+    if notes is not None:
+        if pushed is not None and pushed.get("결과") in ("밀림", "거부"):
+            notes.append("%s%s" % (NOT_PUSHED, pushed.get("까닭") or "까닭 없음"))
+        elif pushed is None and runner.CARD_PUSH_DIR:
+            notes.append(NOT_PUSHED + "올리기 결과 없음(카드가 추적되지 않거나 머리말을 읽지 못함)")
     return True
 
 
+def _등록됐나(project, worktree):
+    """`git worktree list` 에 이 폴더가 올라 있는가."""
+    out = git(project, "worktree", "list", "--porcelain").stdout
+    real = os.path.realpath(worktree)
+    return any(l.startswith("worktree ") and os.path.realpath(l[9:]) == real
+               for l in out.splitlines())
+
+
+def _폴더_지우기(project, issue_id, worktree, 실행):
+    """카드의 작업 폴더를 지운다. (지웠나, 까닭) — 지웠으면 까닭은 None. `실행` 이 아니면 지우지 않고
+    「지울 수 있나」만 답한다. 이름·위치가 어긋나거나 링크이거나 독립 저장소면 지우지 않는다."""
+    expected = "%s.%s" % (project.rstrip("/"), issue_id)
+    if "/" in issue_id or issue_id in ("", ".", "..") or worktree != expected:
+        return False, "폴더 이름이 <프로젝트>.<카드> 와 다르다"
+    if os.path.islink(worktree):
+        return False, "심볼릭 링크라 지우지 않는다"
+    if os.path.isdir(os.path.join(worktree, ".git", "")):
+        return False, "독립 저장소(.git 이 디렉터리)라 지우지 않는다"
+    if not 실행:
+        return True, None
+    reason = None
+    if _등록됐나(project, worktree):
+        r = git(project, "worktree", "remove", "--force", worktree)
+        if r.returncode:
+            reason = (r.stderr or r.stdout).strip() or "git worktree remove 실패"
+    if reason is None and os.path.isdir(worktree):
+        try:
+            shutil.rmtree(worktree)
+        except OSError as e:
+            reason = str(e)
+    if os.path.isdir(worktree):
+        return False, reason or "폴더가 남았다"
+    return True, None
+
+
 def tidy(project, 실행=False):
-    """검토 상태의 카드 가운데 병합된 것을 정리한다. 한 일을 줄 목록으로 돌려준다."""
+    """검토·완료 상태의 카드 가운데 병합된 것의 작업 폴더·가지를 치우고, 검토는 완료로 옮긴다.
+    한 일과 못 지운 것을 줄 목록으로 돌려준다."""
     backlog = os.path.join(project, "docs", "backlog")
     base = base_branch(project)
     if not os.path.isdir(backlog):
@@ -93,25 +138,47 @@ def tidy(project, 실행=False):
 
     done = []
     fetch_base(project, base)
+    if 실행:
+        git(project, "worktree", "prune")   # 폴더가 사라진 등록부터 맞춘다
     for card in board.read_cards(backlog):
-        if card["상태"] != "검토":
+        if card["상태"] not in ("검토", "완료"):
             continue
+        검토 = card["상태"] == "검토"
         issue_id = os.path.splitext(card["file"])[0]
         branch = "loop/%s" % issue_id
+        worktree, live_branch = leftovers(project, issue_id)
+        if not 검토 and not worktree and not live_branch:
+            continue
         if not merged(project, branch, base):
-            done.append("%s — 아직 %s 에 병합되지 않았다" % (card["title"], base))
+            if 검토:
+                done.append("%s — 아직 %s 에 병합되지 않았다" % (card["title"], base))
+            elif worktree:
+                done.append("%s — 작업 폴더를 못 지움 — 아직 %s 에 병합되지 않았다" % (card["title"], base))
             continue
         path = os.path.join(backlog, card["file"])
-        worktree, live_branch = leftovers(project, issue_id)
-        done.append("%s — 완료로 옮긴다%s%s"
-                    % (card["title"],
-                       ", 작업 폴더 삭제" if worktree else "",
-                       ", 가지 삭제" if live_branch else ""))
+        ok, why = (_폴더_지우기(project, issue_id, worktree, False) if worktree else (False, None))
+        head = "완료로 옮긴다" if 검토 else "이미 완료"
+        parts = ([", 작업 폴더 삭제"] if ok else []) + ([", 가지 삭제"] if live_branch else [])
+        line = "%s — %s%s" % (card["title"], head, "".join(parts))
+        if not 검토 and not parts:
+            line = None
+        if line:
+            done.append(line)
+        if worktree and not ok:
+            done.append("%s — 작업 폴더를 못 지움 — %s" % (card["title"], why))
         if not 실행:
             continue
-        set_status(path, "완료")
-        if worktree:
-            git(project, "worktree", "remove", "--force", worktree)
+        if 검토:
+            notes = []
+            set_status(path, "완료", notes=notes)
+            if notes:
+                done[done.index(line)] = line + " — " + notes[0]
+        if ok:
+            ok, why = _폴더_지우기(project, issue_id, worktree, True)
+            if not ok:
+                i = done.index(line)
+                done[i] = done[i].replace(", 작업 폴더 삭제", "")
+                done.insert(i + 1, "%s — 작업 폴더를 못 지움 — %s" % (card["title"], why))
         if live_branch:
             git(project, "branch", "-D", live_branch)
     return done or ["검토 상태인 카드가 없다"]
@@ -165,8 +232,12 @@ def main(argv):
         print("\n".join(__doc__.strip().splitlines()[2:5]))
         return 1
     project = os.path.abspath(os.path.expanduser(args[1] if len(args) > 1 else "."))
-    for line in tidy(project, 실행):
+    lines = tidy(project, 실행)
+    for line in lines:
         print(("  " if 실행 else "  (미리보기) ") + line)
+    failed = sum(1 for l in lines if NOT_PUSHED in l)
+    if 실행 and failed:
+        print("  원격에 못 올린 카드 %d장 — 원격 머리말이 검토·대기로 남는다" % failed)
     if 실행:
         endreport.auto(project)
     if not 실행:

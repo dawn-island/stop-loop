@@ -1987,7 +1987,10 @@ def 연결(경로, 기기="", 배차=False):
     확인 = read_remote(경로).get("확인") or []
     for x in 확인:
         print("연결 확인 — %s — 고칠 값: %s" % (x["까닭"], x["고칠"]))
-    if not 확인:
+    이름없음 = not this_machine_read()
+    if 이름없음:
+        print('연결 확인 — 이 기기 이름이 없어 카드에 호스트 이름이 찍힘 — 고칠 값: "이 기계": "<기기 이름>" 넣기 (%s)' % LIST_FILE)
+    if not 확인 and not 이름없음:
         print("연결 확인 — 문제 없음")
     바뀜, 말 = 목록_올리기(경로, 기기, 배차)
     print(말)
@@ -2277,9 +2280,51 @@ def read_remote(project):
             cards[name] = {"머리말": fm, "title": head, "사람분": _사람분_줄들(text.splitlines()),
                            "커밋때": _커밋때(mirror, tip, name) if fm and fm.get("상태") == "진행" else None}
         return {"없음": False, "때": dt.datetime.now(), "카드": cards, "오류": "", "끝": tip, "가지": base, "설정": 설정,
-                "끝때": _커밋때(mirror, tip, None), "저장소": _폴더이름(project), "확인": 연결_확인(url, cfg)}
+                "끝때": _커밋때(mirror, tip, None), "저장소": _폴더이름(project), "확인": 연결_확인(url, cfg),
+                "호스트이름표": 호스트_이름표(mirror, tip)}
     except Exception as e:                           # 읽기가 무엇으로 실패하든 화면은 이 기계 것을 보인다
         return {**_그림_실패(str(e) or type(e).__name__), "확인": []}
+
+
+HOST_LOG_MAX = 500          # `호스트_이름표` 가 읽는 최근 커밋 수의 상한
+_러너_머리말_제목 = re.compile(r"^작업목록: \S+ 머리말 — (.*, )?돈기계(, .*)?$")
+
+
+def 호스트_이름표(저장소, 끝):
+    """`{호스트 이름: 그 호스트가 돈기계로 쓴 이름 또는 ""}` — 러너가 카드의 `돈기계` 를 직접 쓴 머리말 커밋(제목 `작업목록: <카드> 머리말 — …돈기계…`)만 읽는다.
+
+    호스트는 `Loop-Card-Host` 꼬리표. 보드 단추 커밋도 같은 꼬리표를 싣지만 거기서 호스트는 보드를 본 기기이고 `돈기계` 는 카드를 돌린 다른 기기라 읽지 않는다.
+    어느 호스트 이름과도 다른 `돈기계` 값이 하나뿐인 호스트만 그 이름, 둘 이상이거나 없으면 "". 읽기 전용, 못 읽으면 빈 표."""
+    try:
+        r = _원격_git(저장소, "log", "-%d" % HOST_LOG_MAX, "--format=\x1e%H\x1f%s\x1f%(trailers:key=Loop-Card,valueonly)\x1f%(trailers:key=Loop-Card-Host,valueonly)", 끝)
+        if r.returncode != 0:
+            return {}
+        커밋들, 호스트들 = [], set()
+        for rec in r.stdout.split("\x1e")[1:]:
+            sha, _, rest = rec.partition("\x1f")
+            제목, _, rest = rest.partition("\x1f")
+            카드, _, 호스트 = rest.partition("\x1f")
+            카드, 호스트 = 카드.strip(), 호스트.strip()
+            if not 호스트:
+                continue
+            호스트들.add(호스트)
+            if 카드 and _러너_머리말_제목.match(제목.strip()):
+                커밋들.append((sha, 카드, 호스트))
+        글들 = _묶음_읽기(저장소, ["%s:docs/backlog/%s.md" % (sha, 카드) for sha, 카드, _ in 커밋들])
+        표, 이름들 = {}, {}
+        for sha, 카드, 호스트 in 커밋들:
+            표.setdefault(호스트, "")
+            글 = 글들.get("%s:docs/backlog/%s.md" % (sha, 카드))
+            fm = remote_front_matter(글) if 글 is not None else None
+            이름 = _기기_이름((fm or {}).get("돈기계"))
+            if 이름 and 이름 not in 호스트들:
+                이름들.setdefault(호스트, set()).add(이름)
+        for 호스트, 모음 in 이름들.items():
+            if len(모음) == 1:
+                표[호스트] = next(iter(모음))
+        return 표
+    except Exception:
+        return {}
 
 
 def _커밋때(project, tip, name):
@@ -2339,6 +2384,8 @@ def _그림_글(pic):
                    for n, c in (pic.get("카드") or {}).items()}}
     if "설정" in pic:
         data["설정"] = pic["설정"]
+    if pic.get("호스트이름표"):
+        data["호스트이름표"] = pic["호스트이름표"]
     return data
 
 
@@ -2376,6 +2423,9 @@ def _그림_풀기(data, 저장소=""):
         pic["시도"] = 시도
     if isinstance(data.get("설정"), dict) or ("설정" in data and data["설정"] is None):
         pic["설정"] = data["설정"]
+    표 = data.get("호스트이름표")
+    if isinstance(표, dict):
+        pic["호스트이름표"] = {str(k): str(v) for k, v in 표.items()}
     return pic
 
 
@@ -2456,6 +2506,10 @@ def merge_cards(cards, 그림, 이기계):
     같을 때 이 기계 기록, 다를 때 원격 기록. 하나라도 모르면 상태가 「대기」가 아닌 쪽이 하나뿐일 때 그쪽, 아니면 이 기계 기록."""
     remote = {} if not 그림 or 그림.get("없음") else 그림.get("카드") or {}
     이기계 = _기기_이름(이기계)
+    표 = (그림 or {}).get("호스트이름표") or {}
+
+    def 묶기(run):                                   # 호스트 이름이 표에 있고 이름이 있으면 그 이름, 이름이 없으면 그대로 두고 못 묶은 호스트로 센다
+        return (표[run], "") if 표.get(run) else (run, run if run in 표 else "")
     mine = {c["file"]: c for c in cards}
     if remote and 그림.get("끝"):                      # 거울에서 읽은 그림 — 카드 상태의 출처는 원격 하나다. 사본 카드는 상태를 못 바꾼다
         out = []
@@ -2463,13 +2517,14 @@ def merge_cards(cards, 그림, 이기계):
             rem = remote[name]
             fm = rem["머리말"]
             run = next((v for v in (_기기_이름(x) for x in ((fm or {}).get("돈기계"), (fm or {}).get("기기"))) if v), "")
+            run, 남음 = 묶기(run)
             c = _카드_만들기(name, rem["title"], fm or {}, 사람분=rem.get("사람분"))
             if c["상태"] == "진행" and run and 이기계 and run == 이기계:    # 이 기기가 돌리는 카드만 이 기기의 실시간 줄을 붙인다
                 c["마지막줄"] = _실시간_줄(그림.get("저장소", ""), name)
             이기기 = c["상태"] == "진행" and run and 이기계 and run == 이기계
             out.append({**c, "소식때": rem.get("커밋때") if c["상태"] == "진행" and not 이기기 else None,
                         "도는 기계": run or "기기 모름", "출처": "원격", "이기기돌림": bool(이기기), "원격만": name not in mine,
-                        "원격표시": ["원격 머리말 읽지 못함"] if fm is None else []})
+                        "원격표시": ["원격 머리말 읽지 못함"] if fm is None else [], "호스트이름남음": 남음})
         return _줄_세우기(out)
     if 그림 and not 그림.get("없음") and 그림.get("끝") and 그림.get("저장소"):    # 거울에서 읽었는데 원격에 카드가 0장 — 사본 카드로 돌아가지 않는다. 「저장소」는 읽은 그림만 갖는 표시다(끝만 적은 자리표시는 사본을 쓴다)
         return []
@@ -2481,6 +2536,7 @@ def merge_cards(cards, 그림, 이기계):
         rcard = _카드_만들기(name, rem["title"], fm or {}) if rem else None
         run = next((v for v in (_기기_이름(x) for x in (
             (fm or {}).get("돈기계"), local and local["돈기계"], (fm or {}).get("기기"), local and local["기기"])) if v), "")
+        run, 남음 = 묶기(run)
         if rem is None or broken:
             chosen = local or rcard
         elif local is None:
@@ -2491,7 +2547,7 @@ def merge_cards(cards, 그림, 이기계):
             live = [x for x in (local, rcard) if x["상태"] != "대기"]
             chosen = live[0] if len(live) == 1 else local
         out.append({**chosen, "사람분": local.get("사람분") if local else None, "도는 기계": run or "기기 모름", "출처": "이 기계" if chosen is local else "원격",
-                    "원격만": local is None, "원격표시": ["원격 머리말 읽지 못함"] if broken else []})
+                    "원격만": local is None, "원격표시": ["원격 머리말 읽지 못함"] if broken else [], "호스트이름남음": 남음})
     return _줄_세우기(out)
 
 
@@ -2672,12 +2728,15 @@ def home_numbers(rows, today, 병합=None):
         설명 = "자동 병합 %d · 사람 병합 %d" % (병합["자동"], 병합["사람"]) + (" · 원격 모름 %d곳" % 병합["모름"] if 병합["모름"] else "")
     고리 = lambda 보기: "/cards?보기=" + urllib.parse.quote(보기)  # noqa: E731
     연결 = sum(any(x.startswith("연결 확인") for x in r.get("원격") or []) for r in rows)
+    호스트들 = list(dict.fromkeys(c["호스트이름남음"] for r in rows for c in r.get("카드") or []
+                              if c.get("상태") in ("진행", "검토", "보류") and c.get("호스트이름남음")))
     return [
         {"이름": "진행 중", "수": len(run), "설명": "이 중 %d장 다른 기기" % remote, "카드": run, "위험": False, "고리": 고리("진행")},
         {"이름": "대기", "수": len(wait), "설명": "프로젝트 %d곳" % len({x[0] for x in wait}), "카드": wait, "위험": False, "고리": 고리("대기")},
         {"이름": "이번 주 완료", "수": 수, "설명": 설명, "카드": [], "위험": False, "고리": 고리("병합")},
         {"이름": "손볼 것", "수": len(stop), "설명": "멈춘 실행 %d · 예상 초과 %d" % (hold + alarm, over) + (" · 연결 확인 %d곳" % 연결 if 연결 else ""),
-         "카드": stop, "위험": len(stop) >= 1, "고리": 고리("멈춤")}]
+         "카드": stop, "위험": len(stop) >= 1, "고리": 고리("멈춤"),
+         "글줄": ['기기 이름 없음 — %s 의 목록 파일에 "이 기계" 넣기' % h for h in 호스트들]}]
 
 
 def _사람손_파일들(project):
@@ -3299,9 +3358,10 @@ def render_home(rows, turns, 오류, tab="", 처리=(), today=None, machines="",
     turnp = '<section class="panel turnp" id="todo" aria-labelledby="h-turn"><div class="ph"><h2 id="h-turn">%s</h2>%s</div>%s</section>' % (esc(화면이름["todo"]), tabs, box)
 
     def tile(c):
-        return ('<a class="tile%s%s" href="%s"><span class="lb">%s</span><span class="v">%s</span><span class="sub">%s</span></a>'
+        return ('<a class="tile%s%s" href="%s"><span class="lb">%s</span><span class="v">%s</span><span class="sub">%s</span>%s</a>'
                 % (" risk" if c["위험"] else "", " good" if c["이름"] == "이번 주 완료" and c["수"] != "—" else "",
-                   esc(c["고리"], quote=True), esc(c["이름"]), c["수"], esc(c["설명"])))
+                   esc(c["고리"], quote=True), esc(c["이름"]), c["수"], esc(c["설명"]),
+                   "".join('<span class="sub">%s</span>' % esc(x) for x in c.get("글줄") or [])))
     numbers = '<section class="tiles" aria-label="요약">%s</section>\n' % "".join(tile(c) for c in home_numbers(rows, today, 병합))
 
     def prows(r):

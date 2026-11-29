@@ -7,6 +7,7 @@
 시나리오를 「완료」로 바꾸는 것은 사람이다. 종료 코드: 0 썼다 · 1 쓰지 않았다(까닭을 찍음) · 2 인자 오류.
 돌리는 것은 시나리오 「어떻게 확인하나」 칸에 백틱으로 적힌 명령뿐이다.
 """
+import contextlib
 import datetime as dt
 import glob
 import json
@@ -58,16 +59,22 @@ def read_criteria(text):
     return out
 
 
-def check(criterion, project, run=subprocess.run, timeout=None):
-    """완료 기준 하나를 돌려 `(결과, 근거)`. 결과: 통과 · 실패 · 돌리지 못함 · 기계가 확인하지 못함."""
+def check(criterion, project, run=subprocess.run, timeout=None, cwd=None, fresh=None):
+    """완료 기준 하나를 돌려 `(결과, 근거)`. 결과: 통과 · 실패 · 돌리지 못함 · 기계가 확인하지 못함.
+
+    `cwd` 는 명령이 돌 폴더(없으면 `project`). `fresh` 는 `None`(원본 폴더) 또는 최신 판 작업 폴더에서 돌 때
+    이어지지 않은 준비물 이름 목록(빈 목록 허용). 최신 판에서는 준비물이 모자라면 0 아닌 모든 종료를,
+    아니어도 126·127 을 「실패」가 아니라 「돌리지 못함」으로 본다 — 원본에서 통과하던 명령이 준비물 탓에 실패했을 수 있다.
+    """
     timeout = TIMEOUT if timeout is None else timeout
+    cwd = project if cwd is None else cwd
     cmds = criterion[2]
     if not cmds:
         return "기계가 확인하지 못함", "「어떻게 확인하나」 칸에 돌릴 명령이 없다 — 사람이 확인한다"
     codes, notes, 못 = [], [], []
     for c in cmds:
         try:
-            r = run(shlex.split(c), cwd=project, capture_output=True, text=True, timeout=timeout)
+            r = run(shlex.split(c), cwd=cwd, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             못.append("시간 상한 %s초" % timeout)
             notes.append("`%s` 시간 상한 %s초를 넘김" % (c, timeout))
@@ -76,11 +83,86 @@ def check(criterion, project, run=subprocess.run, timeout=None):
             못.append("띄우지 못함")
             notes.append("`%s` 띄우지 못함: %s" % (c, ex))
             continue
+        if fresh is not None and r.returncode != 0 and (fresh or r.returncode in (126, 127)):
+            못.append("준비물 부족" if fresh else "명령을 못 찾음")
+            notes.append("`%s` 종료 코드 %s — %s" % (c, r.returncode,
+                         "최신 판 작업 폴더에 %s 이 없어 원본에서는 통과하던 명령이 실패했을 수 있다" % ", ".join(fresh)
+                         if fresh else "명령을 못 찾았을 수 있다"))
+            continue
         codes.append(r.returncode)
         tail = " ⏎ ".join(((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-5:])
         notes.append("`%s` 종료 코드 %s%s" % (c, r.returncode, " — " + tail if tail else ""))
     결과 = "실패" if any(x != 0 for x in codes) else ("돌리지 못함" if 못 else "통과")
     return 결과, " / ".join(notes)
+
+
+def _git_out(project, *args):
+    return subprocess.run(("git",) + args, cwd=project, capture_output=True, text=True)
+
+
+def _끝줄(r, 기본):
+    return (r.stderr.strip().splitlines() or r.stdout.strip().splitlines() or [기본])[-1]
+
+
+def fresh_base(project):
+    """기준 판을 알아본다 — `{"상태": 원격없음|받음|못받음, "sha": str|None, "까닭": str|None}`. 예외로 번지지 않는다."""
+    try:
+        sha = runner.start_point(project)
+    except SystemExit as ex:
+        글 = str(ex).strip().splitlines()
+        return {"상태": "못받음", "sha": None, "까닭": 글[0] if 글 else "기준 판을 받지 못했다"}
+    if sha is None:
+        return {"상태": "원격없음", "sha": None, "까닭": None}
+    return {"상태": "받음", "sha": sha, "까닭": None}
+
+
+@contextlib.contextmanager
+def fresh_workdir(project, sha):
+    """기준 판 `sha` 를 임시 작업 폴더에 꺼내 `(폴더|None, 까닭|None, 준비물 부족 목록)` 을 준다. 나올 때 치운다."""
+    holder = tempfile.mkdtemp(prefix="stoploop-endreport-")
+    wd = os.path.join(holder, "base")
+    try:
+        add = _git_out(project, "worktree", "add", "-q", "--detach", wd, sha)
+        if add.returncode:
+            yield None, _끝줄(add, "git worktree add 실패"), []
+            return
+        runner.carry_in(project, wd)
+        부족 = [n for n in runner.CARRY
+                if os.path.exists(os.path.join(project, n)) and not os.path.lexists(os.path.join(wd, n))]
+        yield wd, None, 부족
+    finally:
+        rm = _git_out(project, "worktree", "remove", "--force", wd)
+        shutil.rmtree(holder, ignore_errors=True)
+        if rm.returncode:
+            _git_out(project, "worktree", "prune")
+
+
+def behind_count(project, sha):
+    """원본 폴더 `HEAD` 가 기준 판 `sha` 보다 몇 커밋 뒤인가 — `(n, None)` 또는 `(None, 까닭)`."""
+    if not sha:
+        return None, "기준 판을 받지 못했다"
+    r = _git_out(project, "rev-list", "--count", "HEAD..%s" % sha)
+    if r.returncode or not r.stdout.strip().isdigit():
+        return None, _끝줄(r, "git rev-list 실패")
+    return int(r.stdout.strip()), None
+
+
+def _판_줄(base, 뒤, 까닭_작업):
+    """머리의 「돌린 판」 줄 목록. 원격이 없으면 `None`. `뒤` 는 `behind_count` 의 반환, `까닭_작업` 은 작업 폴더를 못 만든 까닭."""
+    if base["상태"] == "원격없음":
+        return None
+    n, 셀수없는까닭 = 뒤
+    뒤줄 = ("원본 폴더는 기준 가지보다 %d 커밋 뒤" % n) if n else None
+    if base["상태"] == "받음" and 까닭_작업 is None:
+        줄 = "돌린 판: 기준 가지 최신 판(%s)에서 돌렸다" % base["sha"][:8]
+        return [줄 + (" · " + 뒤줄 if 뒤줄 else "")]
+    까닭 = base["까닭"] if base["상태"] == "못받음" else 까닭_작업
+    out = ["돌린 판: 원본 폴더에서 돌렸다 — 최신 판을 만들지 못함: %s" % 까닭]
+    if n is None:
+        out.append("뒤처진 정도를 셀 수 없음: %s" % 셀수없는까닭)
+    elif n:
+        out.append(뒤줄)
+    return out
 
 
 def _git_text(project, 커밋, 경로):
@@ -345,10 +427,10 @@ def _개선(project, no, 손수):
     return out + (["", "형식 밖 %d건" % 밖] if 밖 else []) + (["", "회고 없음 %d건" % 없음] if 없음 else [])
 
 
-def _보고서(sc, cards, rows, hist, 지표, now):
+def _보고서(sc, cards, rows, hist, 지표, now, 판=None):
     lines = ["# %s 끝 보고 — %s" % (sc["번호"], sc["이름"]),
              "%s %s" % (board._다룬카드, ", ".join(sorted(c["file"] for c in cards))),
-             "만든 때: " + now.strftime(_초), "",
+             "만든 때: " + now.strftime(_초)] + (판 or []) + ["",
              "## 완료 기준 확인", "", "| 완료 기준 | 결과 | 근거 |", "|---|---|---|"]
     lines += ["| %s | %s | %s |" % (n, r, _칸글(g)) for n, r, g in rows] or \
              ["| — | 완료 기준 없음 | 시나리오에 완료 기준 표가 없거나 비어 있다 — 통과로 치지 않는다 |"]
@@ -367,6 +449,16 @@ def _보고서(sc, cards, rows, hist, 지표, now):
               "완료를 선언하려면 시나리오 머리 표의 상태를 사람이 「완료」로 고친다. 선언하지 않으면 까닭을 시나리오 "
               "「변경 이력」에 적고, 시나리오를 고쳐 다시 승인한다. 이 장치는 시나리오를 바꾸지 않는다.", ""]
     return "\n".join(lines)
+
+
+def fresh_base_printed(project):
+    print("기준 가지 최신 판을 준비하는 중", file=sys.stderr, flush=True)   # 표준 출력 줄 수를 세는 기존 시험(S-35)을 깨지 않는다
+    return fresh_base(project)
+
+
+@contextlib.contextmanager
+def _없음():
+    yield None, None, []
 
 
 def main(argv):
@@ -389,16 +481,25 @@ def main(argv):
         return 1
     with open(os.path.join(plan, sc["file"]), encoding="utf-8") as f:
         crit = read_criteria(f.read())
-    rows = []
-    for c in crit:
-        print("%s 돌리는 중: %s" % (c[0], " ; ".join(c[2]) or "(명령 없음)"))
-        rows.append((c[0],) + check(c, project))
+    rows, 판 = [], None
+    if any(c[2] for c in crit):
+        base = fresh_base_printed(project)
+        뒤 = behind_count(project, base["sha"])
+        with fresh_workdir(project, base["sha"]) if base["상태"] == "받음" else _없음() as (wd, 까닭, 부족):
+            for c in crit:
+                print("%s 돌리는 중: %s" % (c[0], " ; ".join(c[2]) or "(명령 없음)"))
+                rows.append((c[0],) + (check(c, project, cwd=wd, fresh=부족) if wd else check(c, project)))
+        판 = _판_줄(base, 뒤, 까닭)
+    else:
+        for c in crit:
+            print("%s 돌리는 중: %s" % (c[0], " ; ".join(c[2]) or "(명령 없음)"))
+            rows.append((c[0],) + check(c, project))
     hist = history_items(project, sorted(c["file"] for c in cards))
     path = os.path.join(plan, board.END_REPORT % no)
     now = dt.datetime.now().replace(microsecond=0)
     지표 = _목표지표(project, no, rows, now)
     손수 = len(_사람손_줄(project, no))
-    text = _보고서(sc, cards, rows, hist, 지표 + [""] + _개선(project, no, 손수), now)   # 다 센 뒤에 연다 — 오류가 파일을 비우지 않게
+    text = _보고서(sc, cards, rows, hist, 지표 + [""] + _개선(project, no, 손수), now, 판)   # 다 센 뒤에 연다 — 오류가 파일을 비우지 않게
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
     n = lambda k: sum(1 for r in rows if r[1] == k)  # noqa: E731

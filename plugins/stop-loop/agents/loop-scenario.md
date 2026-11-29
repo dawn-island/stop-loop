@@ -102,6 +102,15 @@ reads the scenario and the drafts together and approves both once.
   Do not put a comment after a header value.
 - Section `완료 조건`: copy the acceptance criteria this card fills **word for word**.
   Changing the wording makes the scenario and the card say different things.
+- Section `시작점`: write the line `- 고치는 파일: \`경로\`` with the element table's
+  「고치는 곳」 paths (several paths: all of them, in backticks, on that one line, no
+  explanation after them). The dispatcher counts only the paths on that line as overlap.
+  A document you only read (a design document, a quoted record) is the 근거: do not
+  put it on that line and do not write it as a backtick path in the section; name it in
+  words. When 「고치는 곳」 is `모름`, do **not** write the 「고치는 파일」 line at all
+  (a section with no backtick path counts as overlapping nothing); instead write every
+  path the card may touch, and the 근거 documents too, as backtick paths in the 시작점
+  section, so the overlap is counted wide.
 - Irreversible changes: state them now. Put the class names in the header
   `되돌리기:` — the card template's Korean names, comma separated, letter for letter:
   데이터베이스 구조 · 외부 시스템에 쓰는 연동 · 배포·인프라 설정 · 인증·권한 규칙

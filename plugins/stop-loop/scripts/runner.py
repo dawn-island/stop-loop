@@ -260,10 +260,14 @@ def load_models(project):
         # autoMerge 는 프로젝트 설정에서만 읽는다 — 기록 41 결정 3 「프로젝트 설정으로 켠다(기본 꺼짐)」.
         if path == project_cfg and isinstance(d.get("autoMerge"), bool):
             models["_autoMerge"] = d["autoMerge"]
+        # autoMergeWaitCi 도 프로젝트 설정에서만 읽는다. 기본 켬 — CI 검사가 있으면 병합 전에 기다린다.
+        if path == project_cfg and isinstance(d.get("autoMergeWaitCi"), bool):
+            models["_autoMergeWaitCi"] = d["autoMergeWaitCi"]
         # githubAccount 도 프로젝트 설정에서만 읽는다 — 전역 한 줄로 모든 저장소가 그 계정이 되지 않게.
         if path == project_cfg and isinstance(d.get("githubAccount"), str) \
                 and d["githubAccount"].strip():
             models["_githubAccount"] = d["githubAccount"].strip()
+    models.setdefault("_autoMergeWaitCi", True)
     return models
 
 
@@ -432,9 +436,14 @@ LIMITS = {                                   # 오래 걸리는 것만 따로
 }
 
 def stage_limits(num, models):
-    """(침묵, 총시간) 초. 프로젝트 설정 `stageLimits` 가 있으면 그것, 없으면 지금 값."""
+    """(침묵, 총시간) 초. 프로젝트 설정 `stageLimits` 가 있으면 그것, 없으면 지금 값. 카드 머리말이 총시간을 덮어쓴다."""
     cfg = ((models or {}).get("_stageLimits") or {}).get(num)
-    return cfg if cfg else LIMITS.get(num, (SILENCE, HARD))
+    silence, hard = cfg if cfg else LIMITS.get(num, (SILENCE, HARD))
+    # 카드 머리말 `시간상한-07: 120`(분) 이 있으면 총시간만 그 값으로 — 양의 정수가 아니면 무시한다
+    minutes = backlog_get("시간상한-%s" % num) if num else ""
+    if minutes.isdigit() and int(minutes) > 0:
+        hard = int(minutes) * 60
+    return silence, hard
 
 
 # 반려는 검증자가 아니라 만든 쪽으로 돌아간다 — 엔진 전이표의
@@ -2117,6 +2126,26 @@ def featuremap_review_stage(models):
     return "08" if skip_reason("size-m", False, policy) else "09"
 
 
+SCOPE_RECHECK_NOTE = (
+    "\n앞 실행의 04 가 「중단」을 적고 멈췄다. 실행 디렉터리의 01-scope.md 등은 그 전에 쓴 것이라 "
+    "저장소의 지금 상태와 다를 수 있다.\n"
+    "앞 중단 까닭은 %s 에 있다 — 이 세션이 그 파일을 덮어쓰기 전에 읽는다.\n"
+    "그 까닭이 지금 작업 가지의 저장소에서 아직 참인지 직접 다시 확인한다"
+    "(파일·병합 여부는 ls·git log·grep). 옛 01 의 「없다」 서술을 그대로 옮기지 않는다.\n"
+    "풀렸으면 04 의 판정 기준대로 진행·축소를 적을 수 있고, 안 풀렸으면 중단을 유지한다. "
+    "판정 기준은 그대로다.\n")
+
+
+def scope_recheck_extra(num, resume, out_path):
+    """중단으로 멈춘 04 를 이어받아 다시 돌릴 때만, 앞 까닭을 지금 저장소에서 다시 확인하라는 글.
+
+    조건: 단계 04 · 이어받기 · 옛 산출물이 `scope_halted` 로 중단. 하나라도 아니면 빈 글.
+    """
+    if num == "04" and resume and scope_halted(out_path):
+        return SCOPE_RECHECK_NOTE % out_path
+    return ""
+
+
 def delegate_text(num, name, out, issue_path, wd, extra="", models=None):
     inputs = ["  - %s  (이슈 원문)" % issue_path]
     featuremap_check = _featuremap_check()
@@ -3746,6 +3775,78 @@ def merge_table(reasons, files, rounds, auto, stages=None, notes=None):
     return "\n".join(out) + "\n\n"
 
 
+CI_WAIT_TRIES = 60       # 자동 병합 전 CI 검사를 묻는 최대 횟수
+CI_WAIT_SECS = 30        # 진행 중·읽지 못함일 때 다음 질문까지 쉬는 초
+CI_NONE_CONFIRM = 3      # 「검사 없음」을 확정하는 연속 횟수 — Actions 가 검사를 등록하는 틈을 건너뛴다
+CI_NONE_SECS = 5
+
+
+def ci_checks_state(res):
+    """`gh pr checks --json bucket,name,link` 한 번의 결과를 `(상태, 실패 목록)` 으로 읽는다.
+
+    상태는 pass · fail · pending · none · unknown. 실패 목록은 `[(이름, 링크)]`.
+    종료 코드가 0 이 아니어도(진행 중은 8) 출력이 JSON 목록이면 출력을 따른다.
+    """
+    out = (res.stdout or "").strip()
+    try:
+        items = json.loads(out) if out else None
+    except ValueError:
+        items = None
+    if not isinstance(items, list):
+        if out == "" and res.returncode == 0:
+            return "none", []
+        if "no checks reported" in out + (res.stderr or ""):
+            return "none", []
+        return "unknown", []
+    if not items:
+        return "none", []
+    buckets = [x.get("bucket") if isinstance(x, dict) else None for x in items]
+    fails = [(x.get("name", ""), x.get("link", "")) for x in items
+             if isinstance(x, dict) and x.get("bucket") in ("fail", "cancel")]
+    if fails:
+        return "fail", fails
+    if any(b not in ("pass", "skipping", "pending") for b in buckets):
+        return "unknown", []
+    if "pending" in buckets:
+        return "pending", []
+    return "pass", []
+
+
+def wait_for_ci(project, target):
+    """PR 의 CI 검사가 끝나기를 기다려 `(결론, 자료)` 를 돌려준다.
+
+    결론은 pass · fail(자료: 실패 목록) · none · timeout · unreadable(자료: 마지막 오류 끝줄).
+    벽시계를 읽지 않고 `time.sleep` 횟수로만 센다.
+    """
+    nones = 0
+    all_unknown = True
+    last = ""
+    for i in range(CI_WAIT_TRIES):
+        res = gh(project, "pr", "checks", target, "--json", "bucket,name,link")
+        state, fails = ci_checks_state(res)
+        if state == "pass":
+            return "pass", []
+        if state == "fail":
+            return "fail", fails
+        delay = CI_WAIT_SECS
+        if state == "none":
+            nones += 1
+            all_unknown = False
+            if nones >= CI_NONE_CONFIRM:
+                return "none", []
+            delay = CI_NONE_SECS
+        else:
+            nones = 0
+            if state == "pending":
+                all_unknown = False
+            else:
+                last = ((res.stderr or "").strip().splitlines() or (res.stdout or "").strip().splitlines()
+                        or [""])[-1]
+        if i < CI_WAIT_TRIES - 1:
+            time.sleep(delay)
+    return ("unreadable", last) if all_unknown else ("timeout", [])
+
+
 def ready_and_merge(project, issue_id, repush_lines, pr_opened, state, models):
     """소각 뒤 PR 을 준비됨으로 바꾸고, 설정이 켜졌고 조건을 모두 채우면 병합한다.
 
@@ -3846,6 +3947,22 @@ def ready_and_merge(project, issue_id, repush_lines, pr_opened, state, models):
             if c.returncode:
                 out.append("PR 댓글을 달지 못했다 — %s" % tail(c))
         return out, None
+
+    if models.get("_autoMergeWaitCi"):
+        out.append("CI 검사를 기다린다")
+        verdict, data = wait_for_ci(project, target)
+        if verdict == "fail":
+            why = "CI 검사 실패: " + ", ".join("%s (%s)" % (n, l) for n, l in data)
+            out.append("자동 병합하지 않는다 — %s" % why)
+            c = gh(project, "pr", "comment", target, "--body",
+                   "자동 병합하지 않는다 — 사람이 병합한다:\n- " + why)
+            if c.returncode:
+                out.append("PR 댓글을 달지 못했다 — %s" % tail(c))
+            return out, None
+        if verdict == "timeout":
+            return out, "CI 검사가 끝나지 않았다 — %d번 물었다. PR 을 그대로 두었다" % CI_WAIT_TRIES
+        if verdict == "unreadable":
+            return out, "CI 검사 결과를 읽지 못했다 — %s" % (data or "알 수 없음")
 
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=project,
                           capture_output=True, text=True)
@@ -4433,7 +4550,8 @@ def main(argv):
             gate_extra = ("\n러너가 이미 돌린 전체 시험 — HEAD 가 이 커밋이면 다시 "
                           "돌리지 않는다(정의 5번):\n%s\n"
                           % full_suite_line("07 게이트", g["commit"], g["secs"]))
-        prompt = delegate_text(num, name, outp, issue, wd, extra=gate_extra,
+        prompt = delegate_text(num, name, outp, issue, wd,
+                               extra=gate_extra + scope_recheck_extra(num, a.resume, outp),
                                models=models)
         if num == "07":
             prompt += human_answer_note(wd)     # 사람이 보드에서 고른 답이 있으면 「구현할 답」이라는 뜻을 위임문이 말한다

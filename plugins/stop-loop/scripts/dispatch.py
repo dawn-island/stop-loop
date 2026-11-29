@@ -225,27 +225,57 @@ def read_cards(project_path):
     return cards, None
 
 
+CARD_PREFIX = "카드:"
+
+
+def _prereq_cards(token, card, cards, lists):
+    """`선행:` 항목 하나가 가리키는 카드 목록. 묶인 카드는 `카드:이름`(시나리오와 상관없이 파일 이름)·`SC-04/E-5`(그 시나리오의 요소)·
+    `E-3`(같은 시나리오의 요소)로 읽고, 접두 없는 이름은 읽지 않는다. 시나리오 밖 카드는 카드 이름으로만 읽는다."""
+    if not _bound(card):
+        return [c for c in cards if c["file"][:-3] == token]
+    if token.startswith(CARD_PREFIX):
+        name = token[len(CARD_PREFIX):].strip()
+        return [c for c in cards if name and c["file"][:-3] == name]
+    sc, _, el = token.partition("/")
+    if not (sc and el and "/" not in el):
+        sc, el = card["시나리오"], token
+    names = (lists or {}).get(sc)
+    return [c for c in cards if c["시나리오"] == sc and el in board.list_value(c["요소"])
+            and (names is None or c["file"][:-3] in names)]
+
+
+def _tokens(card):
+    raw = card["선행"].strip()
+    if raw in ("", "—", "-"):
+        return []
+    return [e.strip() for e in raw.split(",") if e.strip()]
+
+
 def _ready(card, cards, lists=None):
-    """앞선 카드가 모두 완료인가. 묶인 카드는 `선행:` 의 요소 번호를 같은 시나리오 안에서, 시나리오 밖 카드는 카드 이름으로 찾는다.
+    """앞선 카드가 모두 완료인가. 항목을 읽는 법은 `_prereq_cards`.
 
     lists = {시나리오 번호: 「이어지는 이슈」 표의 카드 이름 집합 또는 None}. 표가 있으면 표 밖 카드(회고 카드)는 선행을 막지 않는다.
     """
-    raw = card["선행"].strip()
-    if raw in ("", "—", "-"):
-        return True
-    if not _bound(card):                              # 시나리오 밖 카드: 항목은 카드 이름(파일 이름에서 `.md` 뺀 것)
-        for name in (e.strip() for e in raw.split(",") if e.strip()):
-            same = [c for c in cards if c["file"][:-3] == name]
-            if not same or any(c["상태"] != "완료" for c in same):
-                return False
-        return True
-    names = (lists or {}).get(card["시나리오"])
-    for el in (e.strip() for e in raw.split(",") if e.strip()):
-        same = [c for c in cards if c["시나리오"] == card["시나리오"] and el in board.list_value(c["요소"])
-                and (names is None or c["file"][:-3] in names)]
+    for token in _tokens(card):
+        same = _prereq_cards(token, card, cards, lists)
         if not same or any(c["상태"] != "완료" for c in same):
             return False
     return True
+
+
+def missing_prereqs(card, cards, lists=None):
+    """`선행:` 항목 가운데 가리키는 카드가 하나도 없는 것(원문). 카드가 있기만 하면(완료가 아니어도) 없는 것이 아니다."""
+    return [t for t in _tokens(card) if not _prereq_cards(t, card, cards, lists)]
+
+
+def prereq_notes(name, cards, lists=None):
+    """대기 카드마다 가리키는 선행 카드가 없으면 알림 한 줄."""
+    out = []
+    for c in cards:
+        gone = missing_prereqs(c, cards, lists) if c["상태"] == "대기" else []
+        if gone:
+            out.append("선행 %s 의 카드가 없다 — %s/%s" % (", ".join(gone), name, c["file"]))
+    return out
 
 
 def _bound(card):
@@ -820,6 +850,11 @@ class _Resident:
             self.cur_shown.add(line)
             if line not in self.prev_shown:
                 print(line)
+        cards, why = read_cards(path)
+        for line in ([] if why else prereq_notes(name, cards, lists(path))):
+            self.cur_shown.add(line)
+            if line not in self.prev_shown:
+                print(line)
         self.auto_resume(name, path)
         while len(self.running) < self.cap and self.take(name, path, device):
             pass
@@ -1103,6 +1138,10 @@ def main(argv=None, wheels=None):
             cards, why = read_cards(path)
             card = None
             if not why:
+                for line in prereq_notes(name, cards, lists(path)):
+                    if line not in shown:
+                        shown.add(line)
+                        print(line)
                 card, why = pick_next(cards, handed, set(running), held(path), lists(path),
                                       device=devices.get(name, ""), shared=shared_files(path))
             again = False

@@ -179,6 +179,8 @@ the one place that guards the result.
   that is already taken belongs to another run or a person.
 - Never kill by name (`pkill`, `killall`); stop only the process IDs you
   started. Never delete evidence files.
+- Never wait by process name: wait on a PID you started. 기다림은 PID 로 한다 — `pgrep -f <이름>` 으로
+  자기 자신을 기다리지 않는다 (그 명령줄에 이름이 들어 있어 자기 자신이 걸린다).
 
 # Done
 
