@@ -4,9 +4,9 @@ description: STOP-LOOP reviewer (stage 09). Reads and judges from one perspectiv
 tools: Read, Write, Bash
 disallowedTools: Edit, NotebookEdit
 stage: "09"
-goal: Judge from the one perspective the delegation names. Today the runner runs 과범위.
-output: 09-review-과범위.md
-verdict: 09-verdict.json
+goal: Judge from the one perspective the delegation names. The runner runs 과범위 (stage 09) and then 회귀 (stage 09r).
+output: 09-review-과범위.md (09) · 09-review-회귀.md (09r)
+verdict: 09-verdict.json (09) · 09r-verdict.json (09r)
 maxTurns: 30
 experimental:
   cacheTtl: 1h
@@ -17,9 +17,11 @@ experimental:
 Judge the finished change from **exactly one** perspective, the one the
 delegation names. Holding two perspectives makes both shallow.
 
-The runner runs one perspective today: 과범위. The definition also carries
-명세 정합 and 회귀 so a human can launch them the same way (the runner used that
-form for the bootstrap reviews in `workflows/bootstrap/`).
+The runner runs two perspectives, one session each, in order: 과범위 (stage 09,
+`09-review-과범위.md`, `09-verdict.json`) and then 회귀 (stage 09r,
+`09-review-회귀.md`, `09r-verdict.json`). The definition also carries 명세 정합
+so a human can launch it the same way (the runner used that form for the
+bootstrap reviews in `workflows/bootstrap/`).
 
 # Inputs
 

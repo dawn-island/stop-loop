@@ -291,6 +291,7 @@ STAGES = [
     ("07", "implement",     "loop-worker",          "07-changes.md",      False, None),
     ("08", "qa",            "loop-verifier-qa",     "08-qa.md",           True,  None),
     ("09", "review",        "loop-verifier-review", "09-review-과범위.md", True,  "size-m"),
+    ("09r", "regression",   "loop-verifier-review", "09-review-회귀.md",  True,  "size-m"),
     ("10", "handoff",       None,                   "10-handoff.md",      False, None),
     ("11", "retro",         "loop-pm",              "11-retro.md",        False, None),
 ]
@@ -355,11 +356,13 @@ GOALS = {
            "앞서야 한다."),
     "08": "실제로 돌려서 확인한다. 저장한 값을 다시 조회해 단언한다.",
     "09": "과범위 관점으로만 본다 — 명세에 없는 것을 더했는가.",
+    "09r": ("회귀 관점으로만 본다 — 바뀐 공용 함수의 호출자와 바뀐 계약의 소비자를 찾아, "
+            "변경 밖에서 동작이 달라진 곳이 있는가."),
     "11": ("이 실행에서 무엇이 막혔고 왜 막혔는지를 산출물과 이력으로 되짚는다. "
            "규칙 후보는 초안까지만 — 규칙 파일을 고치지 않는다."),
 }
 
-VERDICT_STAGES = {"02", "06", "08", "09"}
+VERDICT_STAGES = {"02", "06", "08", "09", "09r"}
 
 # 회고(11)만 이 실행 전체를 되짚는다. 다른 스테이지는 앞 산출물만 보지만
 # 회고는 판정 파일과 커밋 이력까지 근거로 삼는다 — 무엇이 몇 번 반려됐고
@@ -419,7 +422,7 @@ STAGE_LABEL = {
     "01": "01 분석", "02": "02 범위 검증", "03": "03 확인 요청", "03a": "03 답변", "07a": "07 결정",
     "04": "04 범위 통제", "05": "05 설계", "05u": "05 시안",
     "06": "06 설계 검토", "07": "07 구현", "08": "08 품질 확인",
-    "09": "09 검토", "10": "10 인계", "11": "11 회고",
+    "09": "09 검토", "09r": "09 회귀 검토", "10": "10 인계", "11": "11 회고",
 }
 
 # 멈춤 한계 — 2026-08-31 실측에서 뽑았다. 정상 세션은 47~610초였고
@@ -454,6 +457,7 @@ FIXERS = {
     "06": ("loop-worker", "05-design.md"),
     "08": ("loop-worker", "07-changes.md"),
     "09": ("loop-worker", "07-changes.md"),
+    "09r": ("loop-worker", "07-changes.md"),
 }
 
 FIX_MSG = """[STOP-LOOP {num} 반려 수정]
@@ -802,6 +806,19 @@ def size_models(models, size):
 def size_efforts(models, size):
     """`size_models` 의 effort 판. 크기가 정확히 일치하는 칸의 열쇠 → effort. 없으면 빈 사전."""
     return dict(models.get("_bySizeEffort", {}).get(size, {})) if size else {}
+
+
+def inherit_regression_model(models):
+    """회귀 세션(09r)의 모델·effort — 설정에 `"09r"` 열쇠가 없으면 그 실행의 09 것을 물려받는다.
+
+    크기 칸이 09 를 덮은 뒤에 불러야 크기 칸의 값을 따라간다. 09 에도 열쇠가 없으면 아무것도 하지
+    않는다(그러면 `call` 이 에이전트 열쇠로 간다). 받은 사전을 고쳐 돌려준다."""
+    if not models.get("09r") and models.get("09"):
+        models["09r"] = models["09"]
+    eff = models.get("_efforts")
+    if isinstance(eff, dict) and not eff.get("09r") and eff.get("09"):
+        eff["09r"] = eff["09"]
+    return models
 
 
 def fix_models(models, num, fix_of, agent):
@@ -1840,6 +1857,8 @@ TEMPLATES = os.path.join(HQ, "workflows", "stop-loop", "templates")
 
 def template_path(num):
     """스테이지의 산출물 틀. 없으면 None — 틀이 없는 스테이지도 돈다."""
+    if num == "09r":
+        num = "09"                      # 회귀 검토는 09 틀을 같이 쓴다
     hits = sorted(glob.glob(os.path.join(TEMPLATES, "%s-*.template.md" % num)))
     return hits[0] if hits else None
 
@@ -2248,6 +2267,68 @@ def delegate_text(num, name, out, issue_path, wd, extra="", models=None):
                            summary=os.path.join(os.path.dirname(out),
                                                 "%s-summary.txt" % num),
                            done=done)
+
+
+# ── 화면 시안 캡처 (ISSUE-mockup-screenshot-06) — 06 직전에 시안 HTML 을 그림으로 남긴다 ──
+BROWSER_NAMES = ("google-chrome", "chromium", "chromium-browser")
+BROWSER_PATHS = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",)
+MOCKUP_SIZE = "1280,800"
+MOCKUP_TIMEOUT = 30
+MOCKUP_HEAD = "화면 시안을 러너가 그려 둔 그림 — 06 은 시안 HTML 과 함께 본다:"
+
+
+def find_browser():
+    """헤드리스로 부를 브라우저 실행 파일. PATH 후보, 그다음 알려진 경로. 없으면 None."""
+    for name in BROWSER_NAMES:
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    for path in BROWSER_PATHS:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def capture_one(browser, html, png):
+    """시안 한 장을 PNG 로 그린다. (True, "") 또는 (False, 이유 한 줄). 예외를 던지지 않는다."""
+    try:
+        with tempfile.TemporaryDirectory() as profile:
+            cmd = [browser, "--headless", "--disable-gpu", "--hide-scrollbars",
+                   "--user-data-dir=%s" % profile,
+                   "--window-size=%s" % MOCKUP_SIZE, "--screenshot=%s" % png,
+                   "file://%s" % html]
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True,
+                                   timeout=MOCKUP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                return False, "시간 초과(%d초)" % MOCKUP_TIMEOUT
+            if p.returncode != 0:
+                return False, "브라우저 종료 코드 %d" % p.returncode
+        if not os.path.isfile(png) or os.path.getsize(png) == 0:
+            return False, "그림 파일이 비었다"
+        return True, ""
+    except Exception as e:                  # 실행 불가·권한 등 — 러너를 멈추지 않는다
+        return False, ("실행 불가: %s" % e).replace("\n", " ")
+
+
+def capture_mockups(root, wd, issue_id):
+    """`design/proposals/<이슈>-*.html` 을 모두 그리고 시안마다 한 줄의 안내문을 돌린다. 없으면 빈 글."""
+    files = sorted(glob.glob(os.path.join(root, "design", "proposals",
+                                          "%s-*.html" % glob.escape(issue_id))))
+    if not files:
+        return ""
+    browser = find_browser()
+    lines = []
+    for html in files:
+        base = os.path.basename(html)
+        if not browser:
+            lines.append("시안 %s: 캡처 못함 — 브라우저 없음" % base)
+            continue
+        png = os.path.join(wd, "05u-%s.png" % base[:-len(".html")])
+        ok, why = capture_one(browser, html, png)
+        lines.append("시안 %s: 그림 %s" % (base, png) if ok
+                     else "시안 %s: 캡처 못함 — %s" % (base, why))
+    return "\n".join(lines)
 
 
 # 규모 S 의 묶인 세션 — 앞 단계 세션 하나가 뒤 단계 일까지 한다(01→03, 02→06).
@@ -3987,6 +4068,9 @@ def ready_and_merge(project, issue_id, repush_lines, pr_opened, state, models):
 def start_point(root):
     """새 작업 폴더의 시작점 — 원격 기준 가지를 가져온 최신 커밋 sha, 원격이 없으면 None.
 
+    인계 방식이 `local` 이면 다르다: 결과가 로컬에만 남는 프로젝트라 원격 기준 가지는
+    낡았다. 원격을 받지 않고 이 기계의 로컬 기준 가지(develop·main·master) 끝 sha 를
+    돌려준다. 원격에만 있는 커밋이 있으면 한 줄 알릴 뿐 멈추지 않는다.
     원격이 있는데 읽지 못하거나 기준 가지가 없으면 멈춘다 — 낡은 로컬 기준 가지로
     조용히 폴백하면 앞 카드의 병합이 빠진 바탕에서 일하게 된다(SC-01 E-3, 03 답변 Q1).
     본체 작업 트리는 건드리지 않는다: 가져오기만 하고 FETCH_HEAD 를 시작점으로 쓴다.
@@ -4000,7 +4084,21 @@ def start_point(root):
         sys.exit("원격 기준 가지에서 작업 폴더를 열지 못했다 — %s%s\n%s"
                  % (why, ": " + tail if tail else "", "\n".join(wrong_account(root))))
 
-    if git("remote", "get-url", "origin").returncode:
+    has_remote = not git("remote", "get-url", "origin").returncode
+    if load_models(root).get("_handoff", "pr") == "local":
+        refs = git("for-each-ref", "--format=%(refname:short)", "refs/heads")
+        base = base_branch(set(refs.stdout.split()))
+        if base is None:
+            if not has_remote:
+                return None
+            sys.exit("작업 폴더를 열지 못했다 — 로컬 기준 가지(develop·main·master)가 없다")
+        if has_remote and not git("fetch", "-q", "origin", base).returncode:
+            n = git("rev-list", "--count", "refs/heads/%s..FETCH_HEAD" % base).stdout.strip()
+            if n.isdigit() and int(n) > 0:
+                print("       ! 원격 %s 에만 있는 커밋이 %s개 있다 — 로컬 %s 가 뒤처졌다 "
+                      "(local 방식이라 로컬 끝에서 연다)" % (base, n, base))
+        return git("rev-parse", "refs/heads/%s" % base).stdout.strip()
+    if not has_remote:
         return None
     ls = git("ls-remote", "--heads", "origin")
     if ls.returncode:
@@ -4485,11 +4583,23 @@ def main(argv):
     # 규모 S 는 앞 단계 세션 하나가 뒤 단계 일까지 한다. dry-run 은 카드를 읽지 않는다.
     merged = (not a.dry_run) and merged_run()
     order = run_order(merged)
+    inherit_regression_model(models)   # 크기 칸이 09 를 덮은 뒤 한 번 — --dry-run 도 같은 값을 보인다
     prebuilt = {}      # 뒤 단계 번호 → 그 산출물을 이번 실행의 묶인 세션이 써 둔 앞 단계 (다음 한 시도는 세션 없이 소비)
     redo = set()       # 02 반려 되돌림 뒤 이어받기 판단에서 빼는 단계
     tried = {}         # 단계 → 이번 실행에서 쓴 마지막 시도 번호 (다시 들어오면 이어 센다)
     asked = set()      # 이번 실행에서 PM(07a)에게 이미 물은 정할 것 원문 — 같은 것은 두 번 묻지 않는다
     human_left = False  # 이번 실행의 07a 답에 사람 결정 라벨이 있었는가 — 그 뒤 07 이 새 정할 것을 또 적으면 멈춘다
+    mockup_cache = []  # 06 직전 캡처 결과 — 묶음 실행에서 02 시점과 06 시점이 같은 그림을 쓴다
+
+    def mockup_extra():
+        """05u 가 돈(이어받음 포함) 실행에서만, 시안 그림 안내를 06 위임문에 덧붙일 글로 돌린다."""
+        if a.dry_run or state["stages"].get("05u", {}).get("status") != "passed":
+            return ""
+        if not mockup_cache:
+            lines = capture_mockups(project, wd, issue_id)
+            mockup_cache.append("\n%s\n%s\n" % (MOCKUP_HEAD, lines) if lines else "")
+        return mockup_cache[0]
+
     idx = 0
     while idx < len(order):
         num, name, agent, out, is_gate, cond = order[idx]
@@ -4497,6 +4607,8 @@ def main(argv):
         outp = os.path.join(wd, out)
         redone = num in redo
         redo.discard(num)
+        if num == "05u":
+            mockup_cache.clear()   # 05u 에 (다시) 들어오면 시안이 바뀔 수 있다 — 묵은 그림을 06 에 넘기지 않는다
         mark = None      # 이번 실행의 묶인 세션이 쓴 단계면 "01+03"·"02+06"
         stage_model = models.get(num) or models.get(agent)
         stage_effort = effort_of(models, num, agent)
@@ -4551,7 +4663,8 @@ def main(argv):
                           "돌리지 않는다(정의 5번):\n%s\n"
                           % full_suite_line("07 게이트", g["commit"], g["secs"]))
         prompt = delegate_text(num, name, outp, issue, wd,
-                               extra=gate_extra + scope_recheck_extra(num, a.resume, outp),
+                               extra=gate_extra + scope_recheck_extra(num, a.resume, outp)
+                               + (mockup_extra() if num == "06" else ""),
                                models=models)
         if num == "07":
             prompt += human_answer_note(wd)     # 사람이 보드에서 고른 답이 있으면 「구현할 답」이라는 뜻을 위임문이 말한다
@@ -4669,7 +4782,8 @@ def main(argv):
         if merged and num in MERGED:
             f = [x for x in order if x[0] == MERGED[num]][0]
             mprompt = merged_delegate(prompt, delegate_text(
-                f[0], f[1], os.path.join(wd, f[3]), issue, wd, models=models), f[0])
+                f[0], f[1], os.path.join(wd, f[3]), issue, wd,
+                extra=mockup_extra() if f[0] == "06" else "", models=models), f[0])
         base = tried.get(num, 0)
         for attempt in range(base + 1, base + 7):  # 상한은 엔진이 쥔다. 이건 안전망
             tried[num] = attempt

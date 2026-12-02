@@ -1,8 +1,8 @@
 # 플러그인 판
 
-- 판: 0.26.0
-- 정본 커밋: 73f199c014ca101602972e86f9a68285f8e7758f
-- 만든 날짜: 2026-11-30
+- 판: 0.27.0
+- 정본 커밋: b1a8937bc669a3533100888c76430978fed3b8ba
+- 만든 날짜: 2026-12-02
 
 ## 담은 것
 
@@ -14,6 +14,7 @@
 - `agents/loop-verifier-review.md`
 - `agents/loop-verifier-scope.md`
 - `agents/loop-worker.md`
+- `agents/senior-engineer.md`
 - `scripts/backlog.py`
 - `scripts/board.py`
 - `scripts/dispatch.py`

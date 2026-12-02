@@ -65,8 +65,10 @@ file and read again, so the same text enters the context twice.
 8. **Mock-up** (screen area only) — every approved screen present, no new screen,
    nothing re-invented that `design/components/` already holds. Find `05-ux.md` and
    `design/proposals/<issue>-<screen>.html` in the run directory and read only the
-   part you need. The hard-coded value check is the machine gate's job; assume it
-   passed.
+   part you need. If the delegation lists a picture (PNG) the runner drew of a
+   mock-up, read it too and look for broken colours, overlapping elements and
+   clipping. If it says 「캡처 못함」, look at the HTML text as before. The
+   hard-coded value check is the machine gate's job; assume it passed.
 9. **설계 경고 신호** — fill the 06 template's 「설계 경고 신호」 table, one line per
    flag (shallow module, information leak, temporal decomposition, pass-through
    method), with whether it applies and the evidence (a place in 05's design or a

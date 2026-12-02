@@ -10,11 +10,12 @@
 첫 화면(`/`)이 보는 목록(`~/.stop-loop/projects.json` 의 `"projects"` 와 `"보기"`)의 모든
 프로젝트를 한 줄씩 보이고, 줄을 누르면 `/p/<이름>/board.html` 에 그 프로젝트 칸반이 열린다.
 
-파일이 진실이다. 보드가 파일을 쓰는 길은 넷뿐이다 — 「카드로 만들기」(개선 거리 화면, 새 아이디어 카드
+파일이 진실이다. 보드가 파일을 쓰는 길은 여섯뿐이다 — 「카드로 만들기」(개선 거리 화면, 새 아이디어 카드
 파일 하나를 쓰고 원격 기준 가지에 올린다), 「대기로 올리기」(시나리오에 안 묶인 아이디어 카드의 `상태:` 줄만
-대기로, 확인 창 뒤에 그 파일 하나만 올린다), 「이 카드에 잇기」(개선 거리 화면, 이미 있는 카드 「## 배경」 끝에 출처 줄만
+대기로 — 승인된 시나리오(확정·구현 중)에 묶인 아이디어 카드도 — 확인 창 뒤에 그 파일 하나만 올린다), 「이 카드에 잇기」(개선 거리 화면, 이미 있는 카드 「## 배경」 끝에 출처 줄만
 더하고 그 파일 하나만 올린다), 「답 보내고 이어받기」·「이어받기」·「보류로 두기」(내 할 일의 멈춘 카드 — 원격 끝에
-`docs/backlog/_요청/<카드>.json` 요청 파일 하나만 올려, 그 카드를 돌던 기기의 상주 배차가 받는다). 모두 127.0.0.1 에서 이 기계의 보드 화면이 보낸 요청만 받는다.
+`docs/backlog/_요청/<카드>.json` 요청 파일 하나만 올려, 그 카드를 돌던 기기의 상주 배차가 받는다). 그리고 「병합」(PR 검토 화면, 확인 창 뒤에 프로젝트 설정 계정으로 `gh pr merge` 한 번)과 「완료 선언」(원격 끝에 시나리오 파일과 색인의 상태만 완료로 바꾼 커밋 하나).
+모두 127.0.0.1 에서 이 기계의 보드 화면이 보낸 요청만 받는다.
 상태를 바꾸려면 그 파일의 `상태:` 줄을 고친다(승격은 사람만 한다, `workflows/01-loop-design.md`).
 러너는 실행 중에 같은 줄을 되쓴다.
 
@@ -879,6 +880,31 @@ def todo_warnings(cards, backlog_dir):
     return out
 
 
+def 선언_조건(project, cards, sc):
+    """내 할 일이 시나리오를 「완료 선언」으로 띄우는 조건 — 확정·구현 중이고 묶인 카드가 모두 완료이며 끝 보고가 그 카드들을 다룬다. 시나리오 화면의 단추도 같은 조건이다."""
+    mine = [c for c in cards if c["시나리오"] == sc["번호"]]
+    return bool(sc["상태"] in ("확정", "구현 중") and mine and all(c["상태"] == "완료" for c in mine)
+                and end_report_cards(os.path.join(project, "docs", "plan"), sc["번호"]) == {c["file"] for c in mine})
+
+
+def 미확인_기준(cards, sc):
+    """확인 안 된 완료 기준 `[(번호, 글)]` — 시나리오 화면 완료 기준 표에서 판정이 「확인됨」이 아닌 것."""
+    return [(r["번호"], sc["완료기준"].get(r["번호"], r["문장"])) for r in criteria_rows(cards, sc) if not r["모두 완료"]]
+
+
+def 선언_폼(name, 번호, 이름, 미확인):
+    """「완료 선언」 확인 창 폼 — 시나리오 화면과 내 할 일 칸이 같은 값으로 그린다."""
+    목록 = " / ".join("%s %s" % x for x in 미확인) or "확인 안 된 완료 기준 없음"
+    물음 = html.escape("return confirm(%s)" % json.dumps(
+        "「%s」 시나리오를 완료로 선언한다 — 원격 저장소의 시나리오 문서 상태만 바꾼다. 확인 안 된 완료 기준: %s. 선언하겠습니까?" % (이름, 목록), ensure_ascii=False), quote=True)
+    return ('<form method="post" action="/p/%s/declare" onsubmit="%s"><input type="hidden" name="scenario" value="%s">'
+            '<input type="hidden" name="confirm" value="1"><button type="submit">완료 선언</button></form>'
+            % (urllib.parse.quote(name, safe=""), 물음, html.escape(번호, quote=True)))
+
+
+검토요약 = {}               # {(프로젝트 절대 경로, 카드 파일): 요약} — 원격바퀴가 채운다. 파일로 남기지 않는다
+
+
 def human_turns(cards, scenarios, project, todo=(), today=None):
     """사람이 움직여야 일이 가는 항목. 보류=멈춤, 검토=사람이 병합할 PR, 그리고 완료 선언 대기. 오래된 것이 위."""
     name = os.path.basename(os.path.abspath(project))
@@ -898,17 +924,25 @@ def human_turns(cards, scenarios, project, todo=(), today=None):
                 요청결과=c.get("요청결과"), 단추=단추_종류(c))
         elif c["상태"] == "검토":
             add("사람이 병합할 PR", c["시나리오"], c["title"], "PR 을 보고 병합한다",
-                _생긴때(project, c), "board.html" if c.get("원격만") else c["file"], c["file"])
+                _생긴때(project, c), "board.html" if c.get("원격만") else c["file"], c["file"],
+                검토="/p/%s/review?card=%s" % (urllib.parse.quote(name, safe=""), urllib.parse.quote(c["file"], safe="")),
+                요약=검토요약.get((os.path.abspath(project), c["file"])))
+        elif c["상태"] == "아이디어" and not c["시나리오"] and not c.get("원격만"):
+            add("올리기", "", c["title"], "대기로 올리면 배차가 집는다", _생긴때(project, c), c["file"], c["file"],
+                크기=c["크기"], 기기=c["기기"])
     for sc in scenarios:
         mine = [c for c in cards if c["시나리오"] == sc["번호"]]
-        if (sc["상태"] in ("확정", "구현 중") and mine and all(c["상태"] == "완료" for c in mine)
-                and end_report_cards(os.path.join(project, "docs", "plan"), sc["번호"]) == {c["file"] for c in mine}):
+        if 선언_조건(project, cards, sc):
             때 = max((c["갱신"] for c in mine if c["갱신"]), default=_모름)
+            기준 = criteria_rows(cards, sc)
+            p = scenario_progress(cards, sc)
             add("완료 선언", sc["번호"], ("%s %s" % (sc["번호"], sc["이름"])).strip(),
-                "완료 보고서를 보고 완료를 선언한다(시나리오 상태를 완료로)", 때, "../plan/" + END_REPORT % sc["번호"], sc["번호"])
+                "완료 보고서를 보고 완료를 선언한다(시나리오 상태를 완료로)", 때, "../plan/" + END_REPORT % sc["번호"], sc["번호"],
+                요소=(p["수"]["완료"], p["분모"]), 기준=(sum(1 for r in 기준 if r["모두 완료"]), len(기준)),
+                **{"확인 안 됨": 미확인_기준(cards, sc), "시나리오 화면": "/p/%s/plan/%s" % (urllib.parse.quote(name, safe=""), urllib.parse.quote(sc["file"], safe=""))})
     out += todo_turns(todo, today or dt.date.today().isoformat(), project)
     # 생긴 때를 모르는 것은 맨 아래. 날짜 글자는 사전순이 곧 시간순이다.
-    return sorted(out, key=lambda t: (t["생긴 때"] == _모름, t["생긴 때"]))
+    return sorted(out, key=lambda t: (t["종류"] == "올리기", t["생긴 때"] == _모름, t["생긴 때"]))
 
 
 def render_turns_text(turns):
@@ -1040,12 +1074,22 @@ def render_text(cards, scenarios=()):
     return "\n".join(lines)
 
 
-def 승격_폼(project, c):
-    """시나리오에 안 묶인 아이디어 카드에만 「대기로 올리기」 폼(확인 창 인라인). 카드 링크 `<a>` 안에는 폼을 못 넣으므로 밖에 둔다."""
-    if c["상태"] != "아이디어" or c["시나리오"] or c.get("원격만"):       # 이 기기 사본에 파일이 없는 카드(다른 기기가 만든 것)는 단추가 고칠 파일이 없다
+def 승격_폼(project, c, scenarios=None, cards=None):
+    """「대기로 올리기」 폼(확인 창 인라인) — 시나리오 없는 아이디어 카드, 그리고 승인된 시나리오(확정·구현 중)에 묶인 아이디어 카드. 카드 링크 `<a>` 안에는 폼을 못 넣으므로 밖에 둔다.
+    `scenarios` 가 없으면 시나리오에 묶인 카드는 승인 여부를 몰라 그리지 않는다. 앞선 요소 카드(`선행:`)가 완료가 아니면 확인 창에 경고 한 줄을 더한다 — 막지 않는다."""
+    if c["상태"] != "아이디어" or c.get("원격만"):       # 이 기기 사본에 파일이 없는 카드(다른 기기가 만든 것)는 단추가 고칠 파일이 없다
         return ""
+    경고 = ""
+    if c["시나리오"]:
+        s = next((x for x in (scenarios or []) if x["번호"] == c["시나리오"]), None)
+        if s is None or s["오류"] or s["상태"] not in ("확정", "구현 중"):
+            return ""
+        for e in c.get("선행") or []:
+            앞 = [x for x in (cards or []) if x["시나리오"] == c["시나리오"] and e in x["요소"]]
+            if not 앞 or any(x["상태"] != "완료" for x in 앞):
+                경고 += " 앞선 요소 %s 가 아직 완료가 아니다 — 배차는 순서대로 올린다." % e
     물음 = html.escape("return confirm(%s)" % json.dumps(
-        "「%s」 카드를 %s 프로젝트의 대기로 올린다. 올리겠습니까?" % (c["title"], project), ensure_ascii=False), quote=True)
+        "「%s」 카드를 %s 프로젝트의 대기로 올린다.%s 올리겠습니까?" % (c["title"], project, 경고), ensure_ascii=False), quote=True)
     return ('<form method="post" action="/p/%s/promote" onsubmit="%s"><input type="hidden" name="card" value="%s">'
             '<input type="hidden" name="confirm" value="1"><button type="submit">대기로 올리기</button></form>'
             % (urllib.parse.quote(project, safe=""), 물음, html.escape(c["file"], quote=True)))
@@ -2488,6 +2532,7 @@ def 원격바퀴(extra, stop):
             items = _보는목록(extra)[0]
             refresh_remote(items)
             threading.Thread(target=미리_계산, args=(items,), name="미리계산", daemon=True).start()   # 바퀴는 기다리지 않는다
+            threading.Thread(target=검토요약_갱신, args=(items,), name="검토요약", daemon=True).start()
         except Exception:                            # noqa: BLE001 — 원격 읽기가 상주를 죽이지 않는다
             pass
         if stop.wait(REMOTE_EVERY):
@@ -3139,7 +3184,7 @@ def render_alarms(alarms, href=lambda a: a["열어 볼 곳"]):
 
 
 NOW_MAX = 5                 # 첫 화면 「지금」 탭에 보이는 줄 수
-_종류_색 = {"멈춤": "orange", "경보": "orange", "못 읽음": "orange", "사람이 병합할 PR": "blue", "완료 선언": "teal"}
+_종류_색 = {"멈춤": "orange", "경보": "orange", "못 읽음": "orange", "사람이 병합할 PR": "blue", "완료 선언": "teal", "올리기": "gray"}
 
 
 def my_turns(rows, turns):
@@ -3277,8 +3322,63 @@ def render_cards(보기, 묶음들, 덧=()):
     return 틀 % {"name": esc(_보기_제목.get(보기, 보기)), "body": "\n".join(parts)}
 
 
+def _병합_칸(t):
+    """내 할 일 「사람이 병합할 PR」 줄 아래 요약 — 원격바퀴가 미리 읽은 값만 그린다(첫 화면은 `gh` 를 부르지 않는다). 모든 값은 이스케이프된다."""
+    esc = html.escape
+    요 = t.get("요약")
+    줄 = []
+    if not 요:
+        줄.append("요약을 아직 읽지 못함 — 다음 원격 확인(1분 안)")
+    elif 요.get("오류"):
+        줄.append("PR 을 읽지 못함 — %s" % 요["오류"])
+    else:
+        까닭 = 요.get("막은 까닭")
+        줄.append("자동 병합 안 됨 — %s" % (" · ".join(까닭) if 까닭 else "까닭 기록 없음"))
+        줄.append("바뀐 파일 %d · +%d −%d" % (요.get("파일 수", 0), 요.get("더함", 0), 요.get("뺌", 0)))
+        줄.append("기계 검사 통과")
+        줄.append("08 품질 확인 %s" % 요.get("08", "기록 없음"))
+        줄.append("반려 이력 " + " ".join("%s %s회" % (x["단계"], x["회차"]) for x in 요.get("반려") or []) if 요.get("반려") else "반려 없음")
+        줄.append("정할 것 %d건" % 요["사람 결정 수"] if 요.get("사람 결정 수") else "정할 것 없음")
+    고리 = []
+    if t.get("검토"):
+        고리.append('<a href="%s">검토하고 병합</a>' % esc(t["검토"], quote=True))
+    if 요 and str(요.get("주소") or "").startswith("https://"):
+        고리.append('<a href="%s">GitHub 에서 보기</a>' % esc(요["주소"], quote=True))
+    return '<div class="treq" style="flex-basis:100%%">%s<div class="tm">%s</div></div>' % (
+        "".join('<div class="tm">%s</div>' % esc(x) for x in 줄), " · ".join(고리))
+
+
+def _선언_칸(t):
+    """내 할 일 「완료 선언」 줄 아래 칸 — 진척, 확인 안 된 완료 기준, 시나리오 화면과 같은 값의 폼, 고리."""
+    esc = html.escape
+    if "요소" not in t:
+        return ""
+    미확인 = [tuple(x) for x in t.get("확인 안 됨") or []]
+    줄 = ["요소 %d/%d 완료 · 완료 기준 %d/%d 확인" % (tuple(t["요소"]) + tuple(t["기준"]))]
+    줄 += ["확인 안 된 완료 기준 %s %s" % x for x in 미확인] or ["확인 안 된 완료 기준 없음"]
+    고리 = '<a href="%s">완료 보고서</a> · <a href="%s">시나리오 상세</a>' % (esc(t["열어 볼 곳"], quote=True), esc(t["시나리오 화면"], quote=True))
+    return '<div class="treq" style="flex-basis:100%%">%s%s<div class="tm">%s</div></div>' % (
+        "".join('<div class="tm">%s</div>' % esc(x) for x in 줄), 선언_폼(t["프로젝트"], t["시나리오"], t["제목"], 미확인), 고리)
+
+
+def _올리기_칸(t):
+    """내 할 일 「올리기」 항목 아래 칸 — 크기·돌 기기, 카드 상세와 같은 값의 「대기로 올리기」 폼, 카드 읽기 고리."""
+    esc = html.escape
+    카드 = t["열쇠"].partition(":")[2]
+    메타 = " · ".join(x for x in ("크기 %s" % t["크기"] if t.get("크기") else "", "돌 기기: %s" % t["기기"] if t.get("기기") else "") if x)
+    폼 = 승격_폼(t["프로젝트"], {"상태": "아이디어", "시나리오": "", "title": t["제목"], "file": 카드})
+    return '<div class="treq" style="flex-basis:100%%">%s%s<a href="%s">카드 읽기</a></div>' % (
+        '<div class="tm">%s</div>' % esc(메타) if 메타 else "", 폼, esc(t["열어 볼 곳"], quote=True))
+
+
 def _요청_칸(t):
     """내 할 일 「멈춤」 줄 아래 요청 칸 — 단추 종류대로 폼. 단추가 없는 항목은 빈 글. 폼은 모두 확인 창을 거친다."""
+    if t.get("종류") == "사람이 병합할 PR":
+        return _병합_칸(t)
+    if t.get("종류") == "완료 선언":
+        return _선언_칸(t)
+    if t.get("종류") == "올리기":
+        return _올리기_칸(t)
     kind = t.get("단추")
     if t.get("종류") != "멈춤" or not kind:
         return ""
@@ -4825,6 +4925,16 @@ def _시나리오_머리(text):
     return 칸, 절
 
 
+def _선언_블록(item, cards, s, 주소):
+    """시나리오 화면의 「완료 선언」 — 내 할 일이 그 시나리오를 「완료 선언」으로 띄우는 조건일 때만, 끝 보고 고리 옆에 확인 창 폼과 확인 안 된 완료 기준."""
+    if not 선언_조건(item["path"], cards, s):
+        return ""
+    미확인 = 미확인_기준(cards, s)
+    목록 = "".join("<li>%s %s</li>" % (html.escape(n), html.escape(g)) for n, g in 미확인) or "<li>확인 안 된 완료 기준 없음</li>"
+    return ('<div class="decl"><p><a href="%splan/%s">완료 보고서</a></p><ul>%s</ul>%s</div>'
+            % (html.escape(주소, quote=True), html.escape(urllib.parse.quote(END_REPORT % s["번호"]), quote=True), 목록, 선언_폼(item["name"], s["번호"], ("%s %s" % (s["번호"], s["이름"])).strip(), 미확인)))
+
+
 def render_scenario(item, cards, scenarios, s, text):
     """`/p/<이름>/plan/SC-nn-*.md` 의 정리된 화면 — 머리말 블록과 `~~` 는 보이지 않고, 요소 표 줄마다 카드 고리가 있다. 원문은 `?원본=1`."""
     esc = html.escape
@@ -4877,13 +4987,13 @@ def render_scenario(item, cards, scenarios, s, text):
         접힘.append('<details class="sec"><summary>%s</summary><div class="md">%s</div></details>' % (esc(_취소선_뺌(제목)), 속))
     본문 = ('<div class="fx"><p class="crumb"><a href="/">%s</a> / <a href="%s">%s</a> / <a href="%sfeatures">%s</a> / %s</p>'
           '<h1>%s %s</h1><p><span class="badge b-%s">%s</span> <span class="badge b-%s">%s</span></p>'
-          '<div class="fbar"><i style="width:%d%%"></i></div><p class="fm">요소 %d/%d 완료 · 완료 기준 %s 확인</p>'
+          '<div class="fbar"><i style="width:%d%%"></i></div><p class="fm">요소 %d/%d 완료 · 완료 기준 %s 확인</p>%s'
           '<section class="who">%s</section><h2>요소</h2>%s<h2>완료 기준</h2>%s%s%s'
           '<p><a href="%splan/%s?원본=1">원본 문서 보기</a></p></div>'
           % (esc(화면이름["home"]), esc(주소, quote=True), esc(item["name"]), esc(주소, quote=True), esc(화면이름["features"]), esc(화면이름["scenario"]),
              esc(s["번호"]), esc(_취소선_뺌(s["이름"])), _배지_색(배지), esc(배지), _배지_색(s["상태"]), esc(s["상태"]), p["퍼센트"] or 0,
              p["수"]["완료"], p["분모"], "%d/%d" % (sum(1 for x in 기준 if x["모두 완료"]), len(기준)) if 기준 else "—",
-             누가왜, 요소표, 기준표, "".join(접힘), _지도_절(item, cards, scenarios, "시나리오:" + s["번호"]), esc(주소, quote=True), esc(s["file"], quote=True)))
+             _선언_블록(item, cards, s, 주소), 누가왜, 요소표, 기준표, "".join(접힘), _지도_절(item, cards, scenarios, "시나리오:" + s["번호"]), esc(주소, quote=True), esc(s["file"], quote=True)))
     return _기능_틀() % {"name": esc("%s %s" % (s["번호"], _취소선_뺌(s["이름"]))), "body": 본문}
 
 
@@ -5550,7 +5660,7 @@ def render_card_detail(item, card, cards, scenarios, history, 머리말=None, �
         fm = {}
     중앙값 = 중앙값 or {"단계": {}, "비용": None, "표본": 0, "오류": ""}
     h = history
-    위 = [_머리_html(card, h, fm, 웹, scenarios, cards, _주소(item["name"]), item["name"]), 승격_폼(item["name"], card), _요약_html(card, cards, h, 중앙값), _흐름_html(h, 중앙값),
+    위 = [_머리_html(card, h, fm, 웹, scenarios, cards, _주소(item["name"]), item["name"]), 승격_폼(item["name"], card, scenarios, cards) + _검토_고리(item["name"], card), _요약_html(card, cards, h, 중앙값), _흐름_html(h, 중앙값),
          '<div class="cols">%s%s</div>' % (_판정_html(card, 검토), _사람_html(card, 검토))]
     if "출처" in card:
         parts.append("<p>출처: %s · 실행 기기 %s</p>" % (esc(card["출처"].replace("이 기계", "이 기기")), esc(_기기_글(card["도는 기계"]))))
@@ -6012,6 +6122,7 @@ def read_timeline_project(project, 끝=None, now=None):
     now = now or dt.datetime.now()
     log = ["git", "-C", _읽을_저장소(project), "log", "--all"] + ([끝] if 끝 else []) + ["--format=" + _시간_서식]
     r = subprocess.run(log, capture_output=True, text=True, timeout=30)
+    끝_읽힘 = bool(끝) and r.returncode == 0              # 끝을 붙여 읽혔으면 그 끝 커밋이 이 기계에 있다 — 「지금」을 원격 끝 트리에서 읽을 수 있다
     if r.returncode != 0 and 끝:                       # 원격 끝 객체가 이 기계에 없으면 이 기계 참조만 읽는다
         r = subprocess.run(log[:5] + log[6:], capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
@@ -6045,6 +6156,18 @@ def read_timeline_project(project, 끝=None, now=None):
         last = (by_card.get(card) or [None])[-1]
         return (last["fm"], last["제목글"]) if last else ({}, card)
 
+    def 지금_상태(card, 사본_머리):                      # (지금 머리말, 지워진 카드인가) — 원격 끝이 읽혔으면 끝 트리, 못 읽으면(끝 객체 없음·깨진 머리말) 작업 사본
+        if 끝_읽힘:
+            글 = _카드_내용들(project, [(끝, card + ".md")]).get((끝, card + ".md"))
+            if 글 is None:
+                return {}, True
+            fm = remote_front_matter(글)
+            if fm is not None:
+                return fm, False
+        if os.path.isfile(os.path.join(project, "docs", "backlog", card + ".md")):
+            return 사본_머리, False
+        return {}, True
+
     이기계 = this_machine_read()
     호스트 = socket.gethostname() if 이기계 else ""
 
@@ -6059,6 +6182,7 @@ def read_timeline_project(project, 끝=None, now=None):
     for card in sorted(cards):
         resumed = [x["때"] for x in commits if x["resumed"] and card in (x["issue"], x["card"])]
         now_fm, now_title = 지금(card)
+        지금머리, 지워짐 = 지금_상태(card, now_fm)
         n_resumed = len(resumed)
         n_hand = int(now_fm.get("재인계", "")) if now_fm.get("재인계", "").isdigit() else 0
         seq = by_card.get(card)
@@ -6093,10 +6217,16 @@ def read_timeline_project(project, 끝=None, now=None):
             if state == "완료" and prev != "완료":
                 완료때[card + ".md"] = c["때"]
             prev = state
+        마지막단계 = max((c["때"] for c in steps.get(card, [])), default=None)
         if run:
-            구간.append(_구간_만들기(card, run, now, True, 기계, n_resumed, n_hand, resumed, steps.get(card, [])))
-        if wait and now_fm.get("상태") == "완료":          # 지금 완료인데 기다림이 열린 채 — 닫는 커밋이 꼬리표가 없어 못 읽은 것. 완료 때, 없으면 마지막 단계 커밋으로 닫는다
-            끝점 = 완료때.get(card + ".md") or max((c["때"] for c in steps.get(card, [])), default=None)
+            if 지워짐 or 지금머리.get("상태") != "진행":    # 지금 진행이 아닌데 열린 채 — 닫는 커밋이 꼬리표가 없거나 카드가 지워졌다. 지금까지 늘리지 않고 닫을 근거에서 닫는다
+                끝점 = next((t for t in (완료때.get(card + ".md"), 마지막단계, seq[-1]["때"] if 지워짐 else None) if t and t > run["시작"]), None)
+                if 끝점:
+                    구간.append(_구간_만들기(card, run, min(끝점, now), False, 기계, n_resumed, n_hand, resumed, steps.get(card, [])))
+            else:
+                구간.append(_구간_만들기(card, run, now, True, 기계, n_resumed, n_hand, resumed, steps.get(card, [])))
+        if wait and (지워짐 or 지금머리.get("상태") == "완료"):  # 지금 완료(또는 지워짐)인데 기다림이 열린 채 — 닫는 커밋이 꼬리표가 없어 못 읽은 것. 완료 때, 없으면 마지막 단계 커밋(지워짐은 마지막 머리말 커밋)으로 닫는다
+            끝점 = 완료때.get(card + ".md") or 마지막단계 or (seq[-1]["때"] if 지워짐 else None)
             if 끝점 and wait["시작"] < min(끝점, now):
                 기다림.append({**wait, "끝": min(끝점, now), "진행 중": False})
         elif wait:
@@ -6183,6 +6313,7 @@ def read_moves(project, 끝=None):
     """커밋마다 `{"때", "카드"(.md 뺀 이름), "단계"(러너 단계 커밋이면 True), "판"}`. 카드는 `Loop-Issue`, 없으면 `Loop-Card`. 못 읽으면 OSError."""
     log = ["git", "-C", _읽을_저장소(project), "log", "--all"] + ([끝] if 끝 else []) + ["--format=" + _움직임_서식]
     r = subprocess.run(log, capture_output=True, text=True, timeout=30)
+    끝_읽힘 = bool(끝) and r.returncode == 0              # 끝을 붙여 읽혔으면 그 끝 커밋이 이 기계에 있다 — 「지금」을 원격 끝 트리에서 읽을 수 있다
     if r.returncode != 0 and 끝:                       # 원격 끝 객체가 이 기계에 없으면 이 기계 참조만 읽는다
         r = subprocess.run(log[:5] + log[6:], capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
@@ -7560,7 +7691,9 @@ def 카드_입력_검사(item, 항목들, form, items, 오늘):
 
 def _카드_커밋(project, tip, rel, msg, 내용=None):
     """원격 끝 `tip` 위에 파일 `rel` 하나만 더한(`내용` 이 있으면 그 글로 바꾼) 커밋 — 임시 색인으로 만들어 사본의 색인·`HEAD`·참조를 건드리지 않는다. (커밋, 까닭).
+    `rel` 이 `{경로: 글}` 사전이면 그 파일들만 한 커밋에 바꾼다(완료 선언의 시나리오 파일과 색인).
     같은 순서가 `bin/runner.py` `_make_commit` 에 있다 — 보드는 러너를 가져오지 못해 두 벌이다. 한쪽을 고치면 다른 쪽도 본다."""
+    파일들 = list(rel.items()) if isinstance(rel, dict) else [(rel, 내용)]
     fd, idx = tempfile.mkstemp(prefix="board-index-")
     os.close(fd)
     os.unlink(idx)
@@ -7569,21 +7702,22 @@ def _카드_커밋(project, tip, rel, msg, 내용=None):
         r = _원격_git(project, "read-tree", tip, env=env)
         if r.returncode:
             return None, _끝줄(r)
-        if 내용 is None:
-            r = _원격_git(project, "hash-object", "-w", "--", rel)
-        else:                                           # `_원격_git` 은 표준 입력을 못 받아 임시 파일로 블롭을 만든다
-            fd2, tmp = tempfile.mkstemp(prefix="board-card-")
-            try:
-                with os.fdopen(fd2, "w", encoding="utf-8", newline="") as f:
-                    f.write(내용)
-                r = _원격_git(project, "hash-object", "-w", "--", tmp)
-            finally:
-                os.unlink(tmp)
-        if r.returncode:
-            return None, _끝줄(r)
-        r = _원격_git(project, "update-index", "--add", "--cacheinfo", "100644,%s,%s" % (r.stdout.strip(), rel), env=env)
-        if r.returncode:
-            return None, _끝줄(r)
+        for 경로, 글 in 파일들:
+            if 글 is None:
+                r = _원격_git(project, "hash-object", "-w", "--", 경로)
+            else:                                       # `_원격_git` 은 표준 입력을 못 받아 임시 파일로 블롭을 만든다
+                fd2, tmp = tempfile.mkstemp(prefix="board-card-")
+                try:
+                    with os.fdopen(fd2, "w", encoding="utf-8", newline="") as f:
+                        f.write(글)
+                    r = _원격_git(project, "hash-object", "-w", "--", tmp)
+                finally:
+                    os.unlink(tmp)
+            if r.returncode:
+                return None, _끝줄(r)
+            r = _원격_git(project, "update-index", "--add", "--cacheinfo", "100644,%s,%s" % (r.stdout.strip(), 경로), env=env)
+            if r.returncode:
+                return None, _끝줄(r)
         r = _원격_git(project, "write-tree", env=env)
         if r.returncode:
             return None, _끝줄(r)
@@ -7619,10 +7753,252 @@ def _올린_뒤_그림(project, r):
             pass
 
 
-def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, 요청=None):
+def 시나리오_상태_글(글, 색인, 번호, 값):
+    """시나리오 파일 글의 머리 표와 `README.md` 색인 글(없으면 None) 해당 줄의 「상태」 칸 맨 앞 상태 낱말을 `값` 으로 바꾼 `(새 글, 새 색인 글 또는 None)`.
+    규칙은 `bin/dispatch.py` 의 `set_scenario_status` 와 같다 — 보드는 배차를 가져오지 못해 두 벌이다. 바꿀 때 두 곳을 함께 고친다."""
+    def swap(cell):
+        body = cell.lstrip()
+        word = next((w for w in _시나리오상태 if body.startswith(w)), None)
+        return cell[:len(cell) - len(body)] + 값 + body[len(word):] if word else cell
+    줄들 = 글.splitlines(True)
+    for i, l in enumerate(줄들):
+        parts = l.split("|")
+        if l.strip().startswith("|") and len(parts) > 2 and parts[1].strip() == "상태":
+            parts[2] = swap(parts[2])
+            줄들[i] = "|".join(parts)
+            break
+    새색인 = None
+    if 색인 is not None:
+        ls = 색인.splitlines(True)
+        col = next((i for l in ls if l.strip().startswith("|") and "[SC-" not in l for i, c in enumerate(l.split("|")) if c.strip() == "상태"), None)
+        for i, l in enumerate(ls):
+            parts = l.split("|")
+            if col and "[%s]" % 번호 in l and len(parts) > col:
+                parts[col] = swap(parts[col])
+                ls[i] = "|".join(parts)
+        새색인 = "".join(ls)
+    return "".join(줄들), 새색인
+
+
+def _원격끝_시나리오_상태(project, tip, 번호):
+    """원격 끝 `tip` 의 시나리오 `번호` 상태(초안·확정·구현 중·완료). 파일이 없거나 읽지 못하면 None."""
+    r = _원격_git(project, "-c", "core.quotepath=false", "ls-tree", "--name-only", tip, "--", "docs/plan/")
+    if r.returncode:
+        return None
+    파일 = next((x for x in r.stdout.splitlines() if re.fullmatch(r"docs/plan/%s-[^/]*\.md" % re.escape(번호), x)), None)
+    if 파일 is None:
+        return None
+    r = _원격_git(project, "show", "%s:%s" % (tip, 파일))
+    if r.returncode:
+        return None
+    s0 = _시나리오_빈것(번호, os.path.basename(파일))
+    _시나리오_풀기(s0, r.stdout.splitlines())
+    return None if s0["오류"] else s0["상태"]
+
+
+# ── 보드의 PR 검토·병합 (ISSUE-board-merge-declare-2026-11-27) ──
+_PR_필드 = "number,url,headRefOid,state,isDraft,mergeable,files,additions,deletions,body"
+
+
+def _gh(project, *args, env=None):
+    """보드가 `gh` 를 부르는 유일한 자리. 묻는 창을 띄우지 않고, 시간 넘김·실행 불가도 실패한 결과로 돌려준다. 시험이 바꿔 끼운다."""
+    e = dict(os.environ if env is None else env)
+    e["GH_PROMPT_DISABLED"] = "1"
+    try:
+        return subprocess.run(["gh", *args], cwd=project, env=e, capture_output=True, encoding="utf-8", errors="replace", timeout=REMOTE_GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "시간 초과")
+    except OSError as err:
+        return subprocess.CompletedProcess(args, 127, "", str(err))
+
+
+def _gh_계정(project):
+    a = _유효_설정(project).get("githubAccount")
+    return a.strip() if isinstance(a, str) and a.strip() else ""
+
+
+def _카드_글_읽기(project, 파일):
+    """카드 글 — 원격 끝(거울)에서 읽히면 그것, 아니면 이 기기 사본. 못 읽으면 빈 글."""
+    끝 = (REMOTE.get(os.path.abspath(project)) or {}).get("끝")
+    if 끝 and os.path.isdir(_거울_경로(project)):
+        try:
+            글 = _카드_내용들(project, [(끝, 파일)]).get((끝, 파일))
+        except Exception:                                # noqa: BLE001
+            글 = None
+        if isinstance(글, str):
+            return 글
+    try:
+        with open(os.path.join(project, "docs", "backlog", 파일), encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _완료_조건_항목(글):
+    """카드 「## 완료 조건」 절의 번호 항목 `[(번호, 글)]`. 절이 없으면 빈 목록."""
+    줄들 = 글.splitlines()
+    시작 = next((i for i, l in enumerate(줄들) if l.strip() == "## 완료 조건"), None)
+    if 시작 is None:
+        return []
+    out = []
+    for l in 줄들[시작 + 1:]:
+        if re.match(r"#{1,6} ", l):
+            break
+        m = re.match(r"\s*(\d+)\.\s+(.*\S)", l)
+        if m:
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
+def 검토_자료(project, 카드):
+    """검토 카드 하나의 PR 을 `gh pr view` 한 번으로 읽어 검토 화면·내 할 일 요약이 쓸 자료로 돌려준다. 예외를 내지 않는다 — 못 읽으면 `오류` 에 까닭."""
+    자료 = {"PR": None, "주소": "", "머리": "", "상태": "", "초안": False, "충돌": "", "파일": [], "더함": 0, "뺌": 0, "막은 까닭": None,
+          "반려": [], "사람 결정": [], "단계": [], "완료 조건": [], "완료 조건 없음": "", "오류": ""}
+    try:
+        stem = 카드.removesuffix(".md")
+        계정 = _gh_계정(project)
+        토큰 = _토큰(계정) if 계정 else None
+        env = dict(os.environ, GH_TOKEN=토큰) if 토큰 else None
+        r = _gh(project, "pr", "view", "loop/" + stem, "--json", _PR_필드, env=env)
+        if r.returncode:
+            자료["오류"] = _끝줄(r)
+        else:
+            pr = json.loads(r.stdout)
+            본문 = pr.get("body") or ""
+            자료.update({"PR": pr.get("number"), "주소": pr.get("url") or "", "머리": pr.get("headRefOid") or "", "상태": pr.get("state") or "",
+                       "초안": bool(pr.get("isDraft")), "충돌": pr.get("mergeable") or "",
+                       "파일": [{"경로": str(f.get("path", "")), "더함": int(f.get("additions") or 0), "뺌": int(f.get("deletions") or 0)} for f in pr.get("files") or []],
+                       "더함": int(pr.get("additions") or 0), "뺌": int(pr.get("deletions") or 0), "막은 까닭": _막은_까닭(본문)})
+            판단 = re.search(r"^## 병합 판단\s*$(.*?)(?=^## |^# |\Z)", 본문, flags=re.S | re.M)
+            for l in (판단.group(1).splitlines() if 판단 else []):
+                칸 = [c.strip() for c in l.strip().strip("|").split("|")]
+                if l.strip().startswith("|") and len(칸) >= 3 and re.fullmatch(r"\d+", 칸[0]):
+                    자료["반려"].append({"단계": 칸[0], "회차": 칸[1], "지적": 칸[2]})
+            자료["사람 결정"] = [x for x in (_절_항목(본문, "사람 결정 미결") or []) if x != "없음"]
+            결과 = re.search(r"스테이지 결과:\s*\n((?:- .*\n?)+)", 본문)
+            for l in (결과.group(1).splitlines() if 결과 else []):
+                m = re.match(r"- (\S+?):\s*(.*)", l)
+                if m:
+                    자료["단계"].append({"단계": m.group(1), "상태": m.group(2).strip()})
+        s08 = next((x["상태"] for x in 자료["단계"] if x["단계"] == "08"), "")
+        회차 = next((x["회차"] for x in 자료["반려"] if x["단계"] == "08"), "0")
+        근거 = "08 %s · 반려 %s회" % (s08 or "기록 없음", 회차)
+        기계 = "통과 — PR 이 열려 있다" if 자료["상태"] == "OPEN" and not 자료["오류"] else "확인 못 함"
+        자료["완료 조건"] = [{"번호": n, "글": g, "근거": 근거, "기계 검사": 기계} for n, g in _완료_조건_항목(_카드_글_읽기(project, 카드))]
+        if not 자료["완료 조건"]:
+            자료["완료 조건 없음"] = "카드에 완료 조건 절이 없다"
+    except Exception as e:                               # noqa: BLE001 — 읽기가 화면·바퀴를 죽이지 않는다
+        자료["오류"] = 자료["오류"] or str(e) or type(e).__name__
+    return 자료
+
+
+def _병합_사유(자료):
+    """병합 확인 창에 보일 채우지 못한 조건 — 막지는 않는다."""
+    사유 = []
+    if 자료["상태"] != "OPEN" or 자료["초안"]:
+        사유.append("기계 검사: PR 이 열려 있지 않거나 초안이다(%s)" % (자료["상태"] or "상태 모름"))
+    s08 = next((x["상태"] for x in 자료["단계"] if x["단계"] == "08"), "")
+    if not s08.startswith("passed"):
+        사유.append("08 판정이 통과가 아니다(%s)" % (s08 or "기록 없음"))
+    if 자료["충돌"] and 자료["충돌"] != "MERGEABLE":
+        사유.append("충돌 없음 확인 못 함(%s)" % 자료["충돌"])
+    if 자료["사람 결정"]:
+        사유.append("사람 결정 미결이 있다(%d건)" % len(자료["사람 결정"]))
+    return 사유
+
+
+def _카드_상태_제목(item, 카드):
+    """검토 화면용 카드 `(제목, 상태)` — 원격 그림이 있으면 그것, 없으면 이 기기 사본. 없으면 `(카드, "")`."""
+    rem = ((REMOTE.get(os.path.abspath(item["path"])) or {}).get("카드") or {}).get(카드)
+    if rem and rem.get("머리말") is not None:
+        return rem.get("title") or 카드, rem["머리말"].get("상태", "")
+    try:
+        path = os.path.join(item["path"], "docs", "backlog", 카드)
+        return title(path), front_matter(path).get("상태", "")
+    except (OSError, UnicodeDecodeError):
+        return 카드, ""
+
+
+def _검토_고리(name, card):
+    if card.get("상태") != "검토":
+        return ""
+    return '<p><a href="/p/%s/review?card=%s">PR 검토</a></p>' % (urllib.parse.quote(name, safe=""), html.escape(urllib.parse.quote(card["file"], safe=""), quote=True))
+
+
+def render_review(item, 카드, 제목, 상태, 자료):
+    """`GET /p/<이름>/review?card=<카드>` — 완료 조건 표·바뀐 파일·지나온 단계와 반려·사람 결정·막은 까닭과 병합 단추. 모든 값은 이스케이프된다."""
+    esc = html.escape
+    표 = lambda 머리, 줄들: _표_html(머리, 줄들)                    # noqa: E731
+    본 = ['<div class="fx"><p><a href="/">%s</a> / <a href="%s">%s</a></p><h1>PR 검토 — %s</h1>' % (
+        esc(화면이름["home"]), esc(_주소(item["name"]), quote=True), esc(item["name"]), esc(제목))]
+    if 상태 != "검토":
+        본.append("<p>검토 카드가 아니다 — 지금 상태 %s</p>" % esc(상태 or "모름"))
+    if 자료["오류"]:
+        본.append("<p>PR 을 읽지 못함 — %s</p>" % esc(자료["오류"]))
+    else:
+        본.append('<p>PR #%s · <a href="%s">GitHub 에서 보기</a> · 상태 %s</p>' % (
+            esc(str(자료["PR"])), esc(자료["주소"], quote=True), esc(자료["상태"])) if str(자료["주소"]).startswith("https://") else "<p>PR #%s · 상태 %s</p>" % (esc(str(자료["PR"])), esc(자료["상태"])))
+        본.append("<h2>완료 조건</h2>")
+        본.append(표(("번호", "완료 조건", "근거", "기계 검사"), [(x["번호"], x["글"], x["근거"], x["기계 검사"]) for x in 자료["완료 조건"]]) if 자료["완료 조건"]
+                else "<p>%s</p>" % esc(자료["완료 조건 없음"] or "카드에 완료 조건 절이 없다"))
+        본.append("<h2>바뀐 파일</h2>")
+        본.append(표(("파일", "더함", "뺌"), [(f["경로"], "+%d" % f["더함"], "−%d" % f["뺌"]) for f in 자료["파일"]] + [("합계", "+%d" % 자료["더함"], "−%d" % 자료["뺌"])]) if 자료["파일"]
+                else "<p>바뀐 파일 없음</p>")
+        본.append("<h2>지나온 단계와 반려</h2>")
+        본.append(표(("단계", "상태"), [(x["단계"], x["상태"]) for x in 자료["단계"]]) if 자료["단계"] else "<p>지나온 단계 기록 없음</p>")
+        본.append(표(("스테이지", "반려 회차", "지적 수"), [(x["단계"], x["회차"], x["지적"]) for x in 자료["반려"]]) if 자료["반려"] else "<p>반려 표 없음</p>")
+        본.append("<h2>사람 결정 남은 것</h2>")
+        본.append("<ul>%s</ul>" % "".join("<li>%s</li>" % esc(x) for x in 자료["사람 결정"]) if 자료["사람 결정"] else "<p>없음</p>")
+        본.append("<h2>자동 병합 안 된 까닭</h2>")
+        까닭 = 자료["막은 까닭"]
+        본.append("<ul>%s</ul>" % "".join("<li>%s</li>" % esc(x) for x in 까닭) if 까닭 else "<p>%s</p>" % ("자동 병합을 막은 까닭 없음" if 까닭 is not None else "기록 없음"))
+        if 상태 == "검토" and 자료["상태"] == "OPEN" and re.fullmatch(r"[0-9a-f]{40}", 자료["머리"]):
+            계정 = _gh_계정(item["path"]) or "gh 기본 계정(프로젝트 설정에 계정 없음)"
+            got = _원격_git(item["path"], "remote", "get-url", "origin")
+            저장소 = got.stdout.strip() if got.returncode == 0 else "원격 없음"
+            사유 = _병합_사유(자료)
+            물음 = "저장소 %s 의 PR #%s 을 GitHub 계정 %s 로 병합한다. 채우지 못한 것: %s. 병합하겠습니까?" % (
+                저장소, 자료["PR"], 계정, " / ".join(사유) if 사유 else "없음")
+            본.append('<form method="post" action="%smerge" onsubmit="%s"><input type="hidden" name="card" value="%s">'
+                    '<input type="hidden" name="head" value="%s"><input type="hidden" name="confirm" value="1"><button type="submit">병합</button></form>'
+                    % (esc(_주소(item["name"]), quote=True), esc("return confirm(%s)" % json.dumps(물음, ensure_ascii=False), quote=True),
+                       esc(카드, quote=True), esc(자료["머리"], quote=True)))
+        elif 자료["상태"] in ("MERGED", "CLOSED"):
+            본.append("<p>%s</p>" % ("이미 병합됨" if 자료["상태"] == "MERGED" else "닫힘"))
+    본.append("</div>")
+    return _기능_틀() % {"name": esc("PR 검토 — " + 제목), "body": "".join(본)}
+
+
+def 검토요약_갱신(items):
+    """보는 목록 프로젝트마다 원격 그림에서 검토 상태인 카드의 PR 요약을 `검토요약` 에 둔다(검토가 아니게 된 카드는 지운다). 예외를 밖으로 내지 않는다."""
+    for item in items:
+        try:
+            키 = os.path.abspath(item["path"])
+            그림 = REMOTE.get(키) or {}
+            새 = {}
+            for 파일, rem in (그림.get("카드") or {}).items():
+                if (rem.get("머리말") or {}).get("상태") != "검토":
+                    continue
+                자료 = 검토_자료(item["path"], 파일)
+                if 자료["오류"]:
+                    새[(키, 파일)] = {"오류": 자료["오류"]}
+                    continue
+                s08 = next((x["상태"] for x in 자료["단계"] if x["단계"] == "08"), "기록 없음")
+                새[(키, 파일)] = {"파일 수": len(자료["파일"]), "더함": 자료["더함"], "뺌": 자료["뺌"], "막은 까닭": 자료["막은 까닭"],
+                               "반려": [{"단계": x["단계"], "회차": x["회차"]} for x in 자료["반려"] if x["회차"].isdigit() and int(x["회차"]) > 0],
+                               "사람 결정 수": len(자료["사람 결정"]), "08": s08, "주소": 자료["주소"], "오류": ""}
+            for k in [k for k in 검토요약 if k[0] == 키]:
+                del 검토요약[k]
+            검토요약.update(새)
+        except Exception:                                # noqa: BLE001 — 한 프로젝트의 실패가 바퀴와 다른 프로젝트를 막지 않는다
+            pass
+
+
+def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, 요청=None, 선언=None):
     """새 카드 파일 하나만 원격 기준 가지 끝 위에 커밋해 올린다. {"결과": 올림 | 올리지 못함 | 원격 없음, "까닭", "커밋"}.
     `승격=True` 면 새 파일이 아니라 원격 끝의 그 카드(아이디어일 때만)에서 `상태:` 줄만 대기로 바꿔 올린다. `잇기` 가 줄 목록이면 원격 끝의 그 카드 「## 배경」 끝에 그 줄들을 더해 올린다
-    (카드가 없으면 「원격에 없음」, 배경 절이 없으면 「올리지 못함」). `요청` 이 `(종류, 글)` 이면 카드가 아니라 요청 파일
+    (카드가 없으면 「원격에 없음」, 배경 절이 없으면 「올리지 못함」). `선언` 이 `SC-nn` 이면 카드가 아니라 원격 끝의 그 시나리오 파일과 `docs/plan/README.md` 색인의 상태를 「완료」로 바꾼
+두 파일만 한 커밋으로 올린다(원격 끝 상태가 확정·구현 중이 아니면 「선언 못 함」). `승격` 은 카드가 시나리오에 묶였으면 원격 끝 시나리오가 확정·구현 중일 때만(아니면 「시나리오 승인 전」). `요청` 이 `(종류, 글)` 이면 카드가 아니라 요청 파일
     `docs/backlog/_요청/<카드>.json` 하나를 그 글로 새로 쓰거나 덮어쓴다(원격 끝의 다른 파일은 그대로). 결과에 「이미 아이디어 아님」(까닭=원격 끝의 상태)·
     「원격에 없음」 이 더 있다. 예외를 내지 않고, 이 기계의 카드 파일은 건드리지 않는다. 밀리면 다시 받아 최대 3번(원격 이력은 다시 쓰지 않는다)."""
     def 끝(결과, 까닭="", 커밋=""):
@@ -7643,10 +8019,12 @@ def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, �
                 return 끝("올리지 못함", "GitHub 계정 %s 의 토큰을 얻지 못함" % account.strip())
             env["GH_TOKEN"] = token
         카드 = 파일이름.removesuffix(".md")
-        rel = "docs/backlog/_요청/%s.json" % 카드 if 요청 is not None else "docs/backlog/" + 파일이름
-        제목 = ("작업목록: %s 요청 — 보드의 " + 요청[0] if 요청 is not None else "작업목록: %s 출처 이음 — 보드의 이 카드에 잇기" if 잇기 is not None else
+        rel = "docs/plan/" if 선언 is not None else "docs/backlog/_요청/%s.json" % 카드 if 요청 is not None else "docs/backlog/" + 파일이름
+        제목 = ("시나리오: " + 선언 + " 완료 선언 — 보드의 완료 선언" if 선언 is not None else
+              "작업목록: %s 요청 — 보드의 " + 요청[0] if 요청 is not None else "작업목록: %s 출처 이음 — 보드의 이 카드에 잇기" if 잇기 is not None else
               "작업목록: %s 대기로 올림 — 보드의 대기로 올리기" if 승격 else "작업목록: %s 새 카드 — 보드의 카드로 만들기")
-        msg = (제목 + "\n\nLoop-Card: %s\nLoop-Card-Host: %s") % (카드, 카드, os.uname().nodename)
+        msg = ((제목 + "\n\nLoop-Scenario: %s\nLoop-Card-Host: %s") % (선언, os.uname().nodename) if 선언 is not None
+               else (제목 + "\n\nLoop-Card: %s\nLoop-Card-Host: %s") % (카드, 카드, os.uname().nodename))
         까닭 = "원격이 계속 움직여 올리지 못함"
         for _ in range(3):
             r = _원격_git(project, "ls-remote", "--heads", url, env=env)
@@ -7667,9 +8045,32 @@ def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, �
             r = _원격_git(project, "-c", "core.quotepath=false", "ls-tree", "--name-only", tip, "--", rel)
             if r.returncode:
                 return 끝("올리지 못함", _끝줄(r))
-            내용 = None
+            내용, 커밋_rel = None, rel
             if 요청 is not None:
                 내용 = 요청[1]
+            elif 선언 is not None:
+                이름들 = r.stdout.splitlines()
+                파일 = next((x for x in 이름들 if re.fullmatch(r"docs/plan/%s-[^/]*\.md" % re.escape(선언), x)), None)
+                if 파일 is None:
+                    return 끝("원격에 없음", "원격 끝에 그 시나리오가 없다")
+                r = _원격_git(project, "show", "%s:%s" % (tip, 파일))
+                if r.returncode:
+                    return 끝("올리지 못함", _끝줄(r))
+                옛 = r.stdout
+                s0 = _시나리오_빈것(선언, os.path.basename(파일))
+                _시나리오_풀기(s0, 옛.splitlines())
+                if s0["상태"] not in ("확정", "구현 중"):
+                    return 끝("선언 못 함", s0["상태"])
+                색인 = None
+                if "docs/plan/README.md" in 이름들:
+                    r = _원격_git(project, "show", "%s:docs/plan/README.md" % tip)
+                    if r.returncode:
+                        return 끝("올리지 못함", _끝줄(r))
+                    색인 = r.stdout
+                새, 새색인 = 시나리오_상태_글(옛, 색인, 선언, "완료")
+                커밋_rel = {파일: 새}
+                if 새색인 is not None:
+                    커밋_rel["docs/plan/README.md"] = 새색인
             elif 잇기 is not None:
                 if not r.stdout.strip():
                     return 끝("원격에 없음", "원격 끝에 그 카드가 없다")
@@ -7686,14 +8087,18 @@ def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, �
                 if r.returncode:
                     return 끝("올리지 못함", _끝줄(r))
                 fm = remote_front_matter(r.stdout) or {}
-                if fm.get("상태") != "아이디어" or fm.get("시나리오"):
+                if fm.get("상태") != "아이디어":
                     return 끝("이미 아이디어 아님", fm.get("상태") or "상태 모름")
+                if fm.get("시나리오"):
+                    상태 = _원격끝_시나리오_상태(project, tip, fm["시나리오"])
+                    if 상태 not in ("확정", "구현 중"):
+                        return 끝("시나리오 승인 전", "시나리오 %s 이 승인 전(%s)" % (fm["시나리오"], 상태 or "상태 모름"))
                 내용 = 승격_글(r.stdout)
                 if 내용 is None:
                     return 끝("올리지 못함", "원격 끝 카드 머리말에 상태 줄이 없다")
             elif r.stdout.strip():
                 return 끝("올리지 못함", "원격에 같은 이름 카드가 있다")
-            sha, why = _카드_커밋(project, tip, rel, msg, 내용)
+            sha, why = _카드_커밋(project, tip, 커밋_rel, msg, 내용)
             if not sha:
                 return 끝("올리지 못함", why)
             r = _원격_git(project, "push", url, "%s:refs/heads/%s" % (sha, base), env=env)
@@ -7826,9 +8231,15 @@ def _승격_처리(서버, item, items, form):
             보이기("카드 파일이 이 기기에 없다 — %s" % 파일)
             return
         fm = remote_front_matter(옛) or {}
-        if fm.get("상태") != "아이디어" or fm.get("시나리오"):
-            보이기("바꾸지 않았다 — %s 은 지금 상태 %s%s" % (파일, fm.get("상태") or "모름", " · 시나리오에 묶임" if fm.get("시나리오") else ""))
+        if fm.get("상태") != "아이디어":
+            보이기("바꾸지 않았다 — %s 은 지금 상태 %s" % (파일, fm.get("상태") or "모름"))
             return
+        if fm.get("시나리오"):
+            sc = next((x for x in 시나리오들(item["path"]) if x["번호"] == fm["시나리오"]), None)
+            상태 = sc["상태"] if sc and not sc["오류"] else None
+            if 상태 not in ("확정", "구현 중"):
+                보이기("바꾸지 않았다 — %s 은 시나리오 %s 이 승인 전(%s)에 묶여 있다" % (파일, fm["시나리오"], 상태 or "상태 모름"))
+                return
         새 = 승격_글(옛)
         if 새 is None:
             보이기("바꾸지 않았다 — 머리말에 상태 줄이 없다")
@@ -7841,7 +8252,7 @@ def _승격_처리(서버, item, items, form):
             return
         r = 카드_올리기(item["path"], 파일, 승격=True)
         _올린_뒤_그림(item["path"], r)
-        if r["결과"] in ("이미 아이디어 아님", "원격에 없음"):
+        if r["결과"] in ("이미 아이디어 아님", "원격에 없음", "시나리오 승인 전"):
             try:
                 with open(경로, "w", encoding="utf-8", newline="") as f:
                     f.write(옛)
@@ -7921,12 +8332,80 @@ def _요청_처리(서버, item, items, form):
         서버.send_error(500, "Internal Error", "요청을 올리다 실패 — %s" % (str(e) or type(e).__name__))
 
 
+def _병합_처리(서버, item, items, form):
+    """`POST /p/<이름>/merge` — 확인 값·카드 이름·머리 커밋 모양 → 원격 그림에서 그 카드가 검토인지 → 설정 계정의 토큰 → `gh pr merge <가지> --merge --match-head-commit <머리>` 한 번 → 결과 줄.
+    어긋나면 400 과 까닭이고 `gh` 를 병합으로 부르지 않는다. 다시 시도하지 않는다."""
+    def g(k):
+        return (form.get(k) or [""])[0]
+
+    def 보이기(줄, 상태=200):
+        본문 = '<p>%s</p><p><a href="/">← %s</a></p>' % (html.escape(줄), html.escape(화면이름["home"]))
+        서버._그리기(FILE_TEMPLATE % {"name": "병합", "body": 본문}, 상태)
+    try:
+        파일, 머리 = g("card"), g("head")
+        if g("confirm") != "1" or not re.fullmatch(r"[^/\\\0]+\.md", 파일) or 파일.startswith(".") or not re.fullmatch(r"[0-9a-f]{40}", 머리):
+            보이기("확인한 요청이 아니거나 카드 이름·머리 커밋이 이상하다 — 병합하지 않았다", 400)
+            return
+        rem = ((REMOTE.get(os.path.abspath(item["path"])) or {}).get("카드") or {}).get(파일)
+        if not rem or (rem.get("머리말") or {}).get("상태") != "검토":
+            보이기("원격 거울에서 그 카드가 검토 상태가 아니다 — 화면을 다시 열라", 400)
+            return
+        env = None
+        계정 = _gh_계정(item["path"])
+        if 계정:
+            토큰 = _토큰(계정)
+            if not 토큰:
+                보이기("GitHub 계정 %s 의 토큰을 얻지 못함 — 병합하지 않았다" % 계정)
+                return
+            env = dict(os.environ, GH_TOKEN=토큰)
+        자료 = 검토_자료(item["path"], 파일)
+        if 자료["오류"] or 자료["상태"] != "OPEN":
+            보이기("병합하지 않았다 — %s" % (자료["오류"] or "PR 이 열려 있지 않다(%s)" % 자료["상태"]))
+            return
+        r = _gh(item["path"], "pr", "merge", "loop/" + 파일.removesuffix(".md"), "--merge", "--match-head-commit", 머리, env=env)
+        if r.returncode == 0:
+            _올린_뒤_그림(item["path"], {"결과": "올림"})
+            보이기("병합했다 — PR #%s" % 자료["PR"])
+        else:
+            보이기("병합하지 못함 — %s" % _끝줄(r))
+    except Exception as e:                              # noqa: BLE001
+        서버.send_error(500, "Internal Error", "병합하다 실패 — %s" % (str(e) or type(e).__name__))
+
+
+def _완료선언_처리(서버, item, items, form):
+    """`POST /p/<이름>/declare` — 확인 값·시나리오 번호 검사 → 원격 끝에서 시나리오 파일과 색인의 상태만 「완료」로 바꾼 커밋 하나를 올리기 → 결과 줄. 이 기기 사본은 쓰지 않는다."""
+    def g(k):
+        return (form.get(k) or [""])[0]
+
+    def 보이기(줄, 상태=200):
+        본문 = '<p>%s</p><p><a href="/">← %s</a></p>' % (html.escape(줄), html.escape(화면이름["home"]))
+        서버._그리기(FILE_TEMPLATE % {"name": "완료 선언", "body": 본문}, 상태)
+    try:
+        번호 = g("scenario")
+        if g("confirm") != "1" or not re.fullmatch(r"SC-\d{2}", 번호):
+            보이기("확인한 요청이 아니거나 시나리오 번호가 이상하다 — 올리지 않았다", 400)
+            return
+        r = 카드_올리기(item["path"], "", 선언=번호)
+        _올린_뒤_그림(item["path"], r)
+        if r["결과"] == "올림":
+            보이기("%s 완료 선언 — 원격 저장소에 올림(커밋 %s)" % (번호, r["커밋"][:7]))
+        elif r["결과"] == "선언 못 함":
+            보이기("올리지 않았다 — 원격 끝에서는 지금 %s(확정·구현 중일 때만 선언한다)" % r["까닭"])
+        elif r["결과"] == "원격 없음":
+            보이기("원격 없음 — 올리지 않았다 %s" % r["까닭"])
+        else:
+            보이기("올리지 못함 — %s" % r["까닭"])
+    except Exception as e:                              # noqa: BLE001
+        서버.send_error(500, "Internal Error", "완료 선언 실패 — %s" % (str(e) or type(e).__name__))
+
+
 _쓰기_잠금 = threading.Lock()
-쓰기_길 = {"make-card": _카드만들기_처리, "promote": _승격_처리, "link-card": _잇기_처리, "card-request": _요청_처리}      # 보드가 파일을 바꾸는 길의 유일한 목록
+쓰기_길 = {"make-card": _카드만들기_처리, "promote": _승격_처리, "link-card": _잇기_처리, "card-request": _요청_처리,
+       "merge": _병합_처리, "declare": _완료선언_처리}      # 보드가 파일을 바꾸는 길의 유일한 목록
 
 
 class 보드서버(작업파일서버):
-    """`/` 첫 화면, `/p/<이름>/…` 그 프로젝트 보드와 카드 화면. 요청마다 그 자리에서 그린다. 파일을 쓰는 길은 「카드로 만들기」
+    """`/` 첫 화면, `/p/<이름>/…` 그 프로젝트 보드와 카드 화면. 요청마다 그 자리에서 그린다. 파일을 쓰는 길은 「병합」(`POST /p/<이름>/merge`)·「완료 선언」(`POST /p/<이름>/declare`) 둘을 더한 여섯이고 — 「카드로 만들기」
     (`POST /p/<이름>/make-card`)·「대기로 올리기」(`POST /p/<이름>/promote`)·「이 카드에 잇기」(`POST /p/<이름>/link-card`)·내 할 일의 「답 보내고 이어받기」·「이어받기」·「보류로 두기」(`POST /p/<이름>/card-request`) 넷이고, 이 기계(127.0.0.1)의 보드 화면이 보낸 요청만 받는다."""
     extra = None
 
@@ -8121,6 +8600,14 @@ class 보드서버(작업파일서버):
                 return
             self._그리기(render_relmap(item, items, 연관_자료(item["path"], cards, scenarios, read_featuremap(item["path"])),
                                        urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)))
+            return
+        if sub == "review":
+            카드 = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("card") or [""])[0]
+            if not re.fullmatch(r"[^/\\\0]+\.md", 카드) or 카드.startswith("."):
+                self.send_error(404, "Not Found", "검토할 카드 이름이 이상하다")
+                return
+            제목, 상태 = _카드_상태_제목(item, 카드)
+            self._그리기(render_review(item, 카드, 제목, 상태, 검토_자료(item["path"], 카드)))
             return
         if sub == "improve":
             self._그리기(improve_page(item, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query), items))
