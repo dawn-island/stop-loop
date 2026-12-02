@@ -3714,7 +3714,8 @@ def _원격_웹(project):
 
 def _소각_로그(project):
     """소각 커밋(`Loop-Stage: burn`)마다 `(sha, 카드 이름, [지운 .workflow 파일])` — git 한 번."""
-    r = _전체_log(project, "--diff-filter=D", "--name-only",
+    # --full-history: 경로를 걸면 git 이 병합된 가지 안의 생성·소각을 건너뛴다 — 가지 참조가 없는 거울에서도 찾게 한다
+    r = _전체_log(project, "--full-history", "--diff-filter=D", "--name-only",
                   "--format=\x1e%H" + _구분 + "%(trailers:key=Loop-Issue,valueonly)" + _구분 + "%(trailers:key=Loop-Stage,valueonly)" + _구분,
                   "--", ".workflow", 앞=("-c", "core.quotepath=false"))
     if r.returncode != 0:
@@ -3855,7 +3856,7 @@ def read_stops(project):
     """실행 폴더(`.workflow/<카드>-<날짜>/`)마다 git 에 마지막으로 쓰인 state.json 의 `stops` 에서 카드별 「같은 지적 재발」 수.
     ({카드: 수}, {못 읽은 카드: 까닭}, 오류 글). 폴더가 하나도 읽히지 않은 카드만 못 읽은 것이다. 예외를 내지 않는다."""
     try:
-        r = _전체_log(project, "--diff-filter=AM", "--name-only", "--format=\x1e%H", "--",
+        r = _전체_log(project, "--full-history", "--diff-filter=AM", "--name-only", "--format=\x1e%H", "--",     # 가지 안 state.json 도(_소각_로그 참고)
                     ".workflow/*/state.json", 앞=("-c", "core.quotepath=false"))
         if r.returncode != 0:
             return {}, {}, "커밋 이력을 읽지 못했다"
@@ -4784,8 +4785,8 @@ def render_retro(qs, 자료, 까닭):
     if 자료["변경"]["줄"]:
         행 = []
         for i, x in enumerate(자료["변경"]["줄"], 1):
-            행.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td>%s</tr>" % (
-                esc(x["날짜"]), esc(x["변경"]), esc(x["지표"]), esc(x["기대"]),
+            행.append('<tr><td>%s</td><td>%s</td><td data-k="변경:%d:지표">%s</td><td>%s</td>%s</tr>' % (
+                esc(x["날짜"]), esc(x["변경"]), i, esc("지표 미정" if x["지표"].strip() in ("", "—") else x["지표"]), esc(x["기대"]),
                 "".join('<td data-k="변경:%d:%s">%s</td>' % (i, k, esc(x[k])) for k in ("전", "뒤", "판정"))))
         칸5 = ("<table class=\"sg-t\"><thead><tr><th>날짜</th><th>변경</th><th>겨냥한 지표</th><th>기대 방향</th><th>전</th><th>뒤</th><th>판정</th></tr></thead>"
              "<tbody>%s</tbody></table>" % "".join(행))
@@ -5790,7 +5791,8 @@ def _커밋들(project):
 
 def _소각_인계(project):
     """소각 커밋이 지운 인계 문서 {폴더 이름: 지워지기 전 글} — 같은 폴더가 여럿이면 가장 최근 것."""
-    r = _git_읽기(project, "-c", "core.quotepath=false", "log", "--all", "--diff-filter=D", "-p", "--format=\x1e%H", "--", ".workflow/*/10-handoff.md")
+    r = _git_읽기(project, "-c", "core.quotepath=false", "log", "--all", "--full-history", "--diff-filter=D", "-p", "--format=\x1e%H", "--",
+                 ".workflow/*/10-handoff.md")          # --full-history: 가지 안에서 소각한 것도(_소각_로그 참고)
     out = {}
     if r.returncode != 0:
         return out
@@ -7048,7 +7050,7 @@ def _이력_읽기(project, 끝, out):
 
     def run(tip):
         return _git_읽기(project, "-c", "core.quotepath=false", "log", "--all", *([tip] if tip else []),
-                        "--no-renames", "--grep=^Loop-Stage: burn$", "--diff-filter=D", "-p",
+                        "--full-history", "--no-renames", "--grep=^Loop-Stage: burn$", "--diff-filter=D", "-p",     # 가지 안 소각도(_소각_로그 참고)
                         "--date=format:%Y-%m-%d", "--format=" + fmt, "--", *pathspec)
     try:
         r = run(끝)

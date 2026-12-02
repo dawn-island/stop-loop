@@ -3661,10 +3661,11 @@ def repush(project, issue_id, mode):
 PROTECTED_PREFIXES = ("workflows/stop-loop/templates/", "workflows/stop-loop/engine/",
                       ".claude/hooks/", "dotfiles/hooks/")
 PROTECTED_EXACT = ("bin/runner.py", "workflows/STANDARD.md", "stop-loop.config.json")
+RECORD_DOC_PATTERN = r"workflows/\d+-[^/]*\.md"      # 기록 문서 — 보호 경로이자 변경 표 자동 줄의 방아쇠
 PROTECTED_PATTERNS = (r"workflows/stop-loop/agents/verifier-[^/]*\.md",
                       r"\.claude/agents/verifier-[^/]*\.md",
                       r"\.claude/settings[^/]*\.json",
-                      r"workflows/\d+-[^/]*\.md")
+                      RECORD_DOC_PATTERN)
 JUDGE_STAGES = ("02", "06", "08", "09")
 
 
@@ -3803,6 +3804,43 @@ def changed_files(project, base_sha, ref="HEAD"):
     d = subprocess.run(["git", "diff", "--name-only", *rng, "--", ".", ":(exclude).workflow"],
                        cwd=project, capture_output=True, text=True)
     return d.stdout.splitlines()
+
+
+# 워크플로우 변경 표 — 보드의 `_변경표_경로`(bin/board.py)와 같은 값. 보드는 러너를 가져오지 않으므로 두 곳에 둔다.
+CHANGE_LOG = os.path.join("workflows", "metrics", "워크플로우-변경.md")
+
+
+def new_record_docs(project, base_sha):
+    """`base_sha` 뒤 HEAD 가 새로 더한 기록 문서(`workflows/숫자-이름.md`)의 번호 — 파일 이름 순.
+    고친 문서·하위 폴더 문서는 넣지 않는다. 기준 해시가 없으면 비교할 수 없어 빈 목록이다."""
+    if not base_sha:
+        return []
+    d = subprocess.run(["git", "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=A",
+                        "%s...HEAD" % base_sha, "--", "workflows"],
+                       cwd=project, capture_output=True, text=True)
+    paths = sorted(p for p in d.stdout.splitlines() if re.fullmatch(RECORD_DOC_PATTERN, p))
+    return [os.path.basename(p).split("-", 1)[0] for p in paths]
+
+
+def append_change_row(project, issue_id, numbers, day):
+    """변경 표 끝에 이 카드의 줄을 더한다 — 더했으면 참. 표 파일이 없거나 어느 「변경」 칸에
+    이미 카드 이름이 있으면 쓰지 않는다(다시 돈 10 인계가 줄을 불리지 않게)."""
+    path = os.path.join(project, CHANGE_LOG)
+    if not os.path.isfile(path):
+        return False
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    name = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(issue_id))
+    for l in text.splitlines():
+        cells = l.strip().strip("|").split("|")
+        if l.strip().startswith("|") and len(cells) > 1 and name.search(cells[1]):
+            return False
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += "| %s | %s (기록 %s, 10 인계 자동 기록) | — | — |\n" % (day, issue_id, "·".join(numbers))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return True
 
 
 def qa_skip_reason(project):
@@ -4273,6 +4311,21 @@ def stage_handoff(project, wd, issue, issue_id, state, models, events, outp, con
                             % split["base"][0]["cmd"]) if base_only else None,
                     turn="러너" if base_only else None)
 
+    # 새 기록 문서를 더한 카드는 변경 표에 한 줄을 카드 가지에 커밋한다 — 병합에 실려 간다.
+    numbers = new_record_docs(project, m.get("sha"))
+    row_added = False
+    if numbers and append_change_row(project, issue_id, numbers, dt.date.today().isoformat()):
+        c = subprocess.run(["git", "commit", "-q", "-m",
+                            "10 인계: 워크플로우 변경 표에 한 줄 — %s\n\nLoop-Issue: %s\nLoop-Stage: 10-change-log"
+                            % (issue_id, issue_id), "--", CHANGE_LOG],
+                           cwd=project, capture_output=True, text=True)
+        if c.returncode:
+            subprocess.run(["git", "checkout", "HEAD", "--", CHANGE_LOG], cwd=project, capture_output=True)
+            print("       ! 변경 표에 줄을 넣지 못했다 — %s"
+                  % ((c.stderr.strip() or c.stdout.strip()).splitlines() or ["커밋 실패"])[-1])
+        else:
+            row_added = True
+
     files = changed_files(project, m.get("sha"), branch)
     scenario, line = scenario_of()
     reasons = merge_reasons(files, state.get("rounds", []), backlog_get("크기"),
@@ -4283,6 +4336,8 @@ def stage_handoff(project, wd, issue, issue_id, state, models, events, outp, con
         notes.append("플러그인 판 대체: %s 가 없어 %s 로 이었다 (%s, %s)"
                      % (fb.get("from") or "기록된 폴더", fb.get("to") or "설치본",
                         fb.get("reason"), fb.get("stage") or "이어받기"))
+    if row_added:
+        notes.append("워크플로우 변경 표에 한 줄을 더했다 (%s)" % CHANGE_LOG)
     # 07 「참고 사항」은 병합과 무관한 메모라 병합을 막지 않는다 — 03a·07a 사람 결정만 센다(시나리오 여부와 무관).
     counted = [x for x in human if x[0] in ("03a", "07a")]
     if scenario:
