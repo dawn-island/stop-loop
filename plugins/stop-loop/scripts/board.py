@@ -10,11 +10,12 @@
 첫 화면(`/`)이 보는 목록(`~/.stop-loop/projects.json` 의 `"projects"` 와 `"보기"`)의 모든
 프로젝트를 한 줄씩 보이고, 줄을 누르면 `/p/<이름>/board.html` 에 그 프로젝트 칸반이 열린다.
 
-파일이 진실이다. 보드가 파일을 쓰는 길은 여섯뿐이다 — 「카드로 만들기」(개선 거리 화면, 새 아이디어 카드
+파일이 진실이다. 보드가 파일을 쓰는 길은 일곱뿐이다 — 「카드로 만들기」(개선 거리 화면, 새 아이디어 카드
 파일 하나를 쓰고 원격 기준 가지에 올린다), 「대기로 올리기」(시나리오에 안 묶인 아이디어 카드의 `상태:` 줄만
 대기로 — 승인된 시나리오(확정·구현 중)에 묶인 아이디어 카드도 — 확인 창 뒤에 그 파일 하나만 올린다), 「이 카드에 잇기」(개선 거리 화면, 이미 있는 카드 「## 배경」 끝에 출처 줄만
 더하고 그 파일 하나만 올린다), 「답 보내고 이어받기」·「이어받기」·「보류로 두기」(내 할 일의 멈춘 카드 — 원격 끝에
-`docs/backlog/_요청/<카드>.json` 요청 파일 하나만 올려, 그 카드를 돌던 기기의 상주 배차가 받는다). 그리고 「병합」(PR 검토 화면, 확인 창 뒤에 프로젝트 설정 계정으로 `gh pr merge` 한 번)과 「완료 선언」(원격 끝에 시나리오 파일과 색인의 상태만 완료로 바꾼 커밋 하나).
+`docs/backlog/_요청/<카드>.json` 요청 파일 하나만 올려, 그 카드를 돌던 기기의 상주 배차가 받는다). 그리고 「병합」(PR 검토 화면, 확인 창 뒤에 프로젝트 설정 계정으로 `gh pr merge` 한 번)과 「완료 선언」(원격 끝에 시나리오 파일과 색인의 상태만 완료로 바꾼 커밋 하나),
+회고 화면의 「넘김」·「지켜봄」(확인 창 뒤에 hq 원격 끝의 회고 검토 기록 `docs/retro/reviewed.jsonl` 에 줄만 덧붙인 그 파일 하나를 올린다 — 판정한 묶음은 보관함으로 간다).
 모두 127.0.0.1 에서 이 기계의 보드 화면이 보낸 요청만 받는다.
 상태를 바꾸려면 그 파일의 `상태:` 줄을 고친다(승격은 사람만 한다, `workflows/01-loop-design.md`).
 러너는 실행 중에 같은 줄을 되쓴다.
@@ -4330,18 +4331,132 @@ def _회고_제안_읽기(글):
 
 
 def _제안_묶기(회고들):
-    """`[(회고한 카드, 날짜, 제안 줄들)]` → 같은 원문끼리 묶은 `[{원문, 절, 근거수(서로 다른 회고 카드 수), 새로나옴(가장 이른 날짜), 출처: [(카드, 열쇠)]}]`."""
+    """`[(회고한 카드, 날짜, 제안 줄들[, {프로젝트, 폴더}])]` → 같은 원문끼리 묶은 `[{원문, 절, 근거수(서로 다른 회고 카드 수), 새로나옴(가장 이른 날짜), 출처: [(카드, 열쇠)],
+    프로젝트수, 마지막(가장 늦은 날짜), 상세: [{프로젝트, 폴더, 카드, 열쇠, 날, 원문}]}]`. 넷째 칸(메타)이 없으면 상세의 프로젝트·폴더는 None 이다."""
     묶음 = {}
-    for 카드, 날짜, 줄들 in 회고들:
+    for 카드, 날짜, 줄들, *메 in 회고들:
+        메 = 메[0] if 메 else {}
         for 절, 원문, 열쇠 in 줄들:
-            z = 묶음.setdefault(원문, {"원문": 원문, "절": 절, "근거수": 0, "새로나옴": 날짜, "출처": [], "카드들": set()})
+            z = 묶음.setdefault(원문, {"원문": 원문, "절": 절, "근거수": 0, "새로나옴": 날짜, "마지막": 날짜, "출처": [], "카드들": set(), "상세": []})
             z["카드들"].add(카드)
             z["새로나옴"] = min(z["새로나옴"], 날짜)
+            z["마지막"] = max(z["마지막"], 날짜)
             if (카드, 열쇠) not in z["출처"]:
                 z["출처"].append((카드, 열쇠))
+            상세 = {"프로젝트": 메.get("프로젝트"), "폴더": 메.get("폴더"), "카드": 카드, "열쇠": 열쇠, "날": 날짜, "원문": 원문}
+            if not any((x["프로젝트"], x["폴더"], x["열쇠"]) == (상세["프로젝트"], 상세["폴더"], 열쇠) for x in z["상세"]):
+                z["상세"].append(상세)
     for z in 묶음.values():
         z["근거수"] = len(z.pop("카드들"))
+        z["프로젝트수"] = len({x["프로젝트"] for x in z["상세"]})
     return list(묶음.values())
+
+
+# ── 회고 검토 기록과 보관함 (ISSUE-board-retro-review-archive-2026-12-02) ──
+# 검토 기록은 hq 저장소 `docs/retro/reviewed.jsonl` — 한 줄이 제안 하나(출처 = 프로젝트·실행 폴더·제안 열쇠)의 판정이다. 회고 문장은 적지 않는다.
+# 덧붙이기만 하고 같은 출처는 마지막 줄이 이긴다. 쓰는 길은 판정 단추(`retro-review`)와 처음 채우기 명령(`--회고검토-채우기`) 둘이다.
+검토_경로 = "docs/retro/reviewed.jsonl"
+검토_판정 = ("반영함", "작게 반영", "넘김", "지켜봄")
+_검토_필수 = ("프로젝트", "폴더", "열쇠", "날", "판정")
+_검토_선택 = ("까닭", "묶음", "이음")
+
+
+def 검토_줄_검사(d):
+    """검토 기록 한 줄(사전)이 쓸 수 있는 모양인가 — 틀린 까닭 하나, 맞으면 빈 글. 판정 단추와 처음 채우기 명령이 함께 쓴다."""
+    if not isinstance(d, dict):
+        return "JSON 객체가 아니다"
+    for k in _검토_필수:
+        if not isinstance(d.get(k), str) or not d[k].strip():
+            return "필수 칸 「%s」 이 비었다" % k
+    if d["판정"] not in 검토_판정:
+        return "판정은 %s 중 하나여야 한다 — %s" % ("·".join(검토_판정), d["판정"])
+    if not _날짜(d["날"]):
+        return "날은 YYYY-MM-DD 여야 한다 — %s" % d["날"]
+    if d["판정"] == "넘김" and not str(d.get("까닭") or "").strip():
+        return "넘김은 까닭이 있어야 한다"
+    for k in _검토_선택:
+        if k in d and not isinstance(d[k], str):
+            return "칸 「%s」 은 글이어야 한다" % k
+    return ""
+
+
+def 검토_줄_글(d):
+    """검토 기록 한 줄의 글 — 필수 다섯과 값이 있는 선택 칸만, 정해진 차례로."""
+    return json.dumps({k: d[k] for k in _검토_필수 + _검토_선택 if k in d and (k in _검토_필수 or str(d[k]).strip())}, ensure_ascii=False)
+
+
+def 검토_읽기(글):
+    """검토 기록 글 → `{"기록": {(프로젝트, 폴더, 열쇠): 줄 사전}, "건너뜀": n}`. 글이 None(파일 없음)이면 빈 기록.
+    JSON 이 아니거나 필수 칸이 빠진 줄은 건너뛰어 센다(빈 줄은 세지 않는다). 같은 출처는 마지막 줄이 이긴다."""
+    기록, 건너뜀 = {}, 0
+    for l in (글 or "").splitlines():
+        if not l.strip():
+            continue
+        try:
+            d = json.loads(l)
+        except ValueError:
+            건너뜀 += 1
+            continue
+        if not isinstance(d, dict) or any(not isinstance(d.get(k), str) or not d[k].strip() for k in _검토_필수):
+            건너뜀 += 1
+            continue
+        기록[(d["프로젝트"], d["폴더"], d["열쇠"])] = d
+    return {"기록": 기록, "건너뜀": 건너뜀}
+
+
+def 검토_입히기(제안들, 기록, 채택):
+    """`_제안_진행` 의 묶음들에 검토 기록을 입힌다 — 묶음 이름이 같은 묶음끼리 합치고(FN-03), 출처마다 판정을 붙이고(FN-04),
+    「반영 뒤 재발」을 가린 뒤(FN-05) 재발 → 프로젝트 수 → 카드 수 → 마지막 날 차례로 늘어놓는다. 묶음마다 더하는 칸:
+    `묶음이름`(없으면 빈 글)·`원문들`·`출처상태: [{프로젝트, 폴더, 열쇠, 날, 카드, 원문, 판정(미검토면 None), 까닭, 검토날, 이음}]`·`미검토수`·`재발`."""
+    채택표 = {}
+    for c in 채택:
+        m = re.fullmatch(r"(\S+)\s+(R-\d+)", (c.get("회고제안") or "").strip())
+        if m:
+            채택표.setdefault((m.group(1), m.group(2)), c["file"].removesuffix(".md"))
+    글 = lambda d, k: str(d.get(k) or "").strip()          # noqa: E731 — 손으로 고친 줄의 선택 칸이 글이 아니어도 화면이 죽지 않게
+    이름 = lambda z: next((글(기록[k], "묶음") for k in ((x["프로젝트"], x["폴더"], x["열쇠"]) for x in z["상세"])   # noqa: E731
+                          if k in 기록 and 글(기록[k], "묶음")), "")
+    합친, 차례 = {}, []
+    for z in 제안들:
+        n = 이름(z)
+        if n and n in 합친:
+            y = 합친[n]
+            y["원문들"].append(z["원문"])
+            y["상세"] += [x for x in z["상세"] if x not in y["상세"]]
+            y["출처"] += [s for s in z["출처"] if s not in y["출처"]]
+            y["새로나옴"], y["마지막"] = min(y["새로나옴"], z["새로나옴"]), max(y["마지막"], z["마지막"])
+            for k in ("반영", "효과", "경고"):
+                y[k] = y[k] or z[k]
+            y["채택"] = y["채택"] or z["채택"]
+            continue
+        y = dict(z, 묶음이름=n, 원문들=[z["원문"]], 상세=list(z["상세"]), 출처=list(z["출처"]))
+        if n:
+            y["원문"] = n
+            합친[n] = y
+        차례.append(y)
+    for y in 차례:
+        y["근거수"] = len({x["카드"] for x in y["상세"]})
+        y["프로젝트수"] = len({x["프로젝트"] for x in y["상세"]})
+        상태 = []
+        for x in y["상세"]:
+            d = 기록.get((x["프로젝트"], x["폴더"], x["열쇠"]))
+            판정, 까닭, 검토날, 이음 = None, "", "", ""
+            if d:
+                판정, 까닭, 검토날, 이음 = d["판정"], 글(d, "까닭"), d["날"], 글(d, "이음")
+            elif (x["카드"], x["열쇠"]) in 채택표:
+                이음 = 채택표[(x["카드"], x["열쇠"])]
+                판정 = "반영함(%s)" % 이음
+            상태.append(dict(x, 판정=판정, 까닭=까닭, 검토날=검토날, 이음=이음))
+        y["출처상태"] = 상태
+        y["미검토수"] = sum(1 for s in 상태 if s["판정"] is None)
+        반영날 = [s["검토날"] for s in 상태 if s["판정"] in ("반영함", "작게 반영") and s["검토날"]]
+        y["재발"] = bool(반영날) and any(s["판정"] is None and s["날"] > min(반영날) for s in 상태)
+    return sorted(차례, key=lambda y: (not y["재발"], -y["프로젝트수"], -y["근거수"], _역순(y["마지막"])))
+
+
+def _역순(글):
+    """날짜 글을 늦은 것이 앞에 오는 정렬 열쇠로."""
+    return [-ord(ch) for ch in 글 or ""]
 
 
 def _제안_진행(제안들, 카드들, 변경, 오늘):
@@ -4562,20 +4677,32 @@ def _단계_표(ds):
 
 
 def _회고_줄들(ctx, ds):
-    """카드들의 소각된 실행 가운데 회고 글이 있는 것 — `[(카드, 날짜, 제안 줄들)]` 와 `{(카드, 원문): (프로젝트, 경로, 커밋, 종류)}`."""
+    """카드들의 소각된 실행 가운데 회고 글이 있는 것 — `[(카드, 날짜, 제안 줄들, {프로젝트, 폴더})]` 와 `{(카드, 원문): (프로젝트, 경로, 커밋, 종류)}`.
+    열쇠를 모르는 제안 줄의 열쇠는 `<절 번호>#<그 절 표 안 순번>` 으로 채운다 — 검토 기록이 그 제안을 가리킬 수 있게."""
     out, 위치 = [], {}
     for d in ds:
         for r in d["실행"]:
             글 = _본문(ctx, r, "11-retro.md")
             if not 글:
                 continue
-            줄들 = _회고_제안_읽기(글)
+            줄들, 순번 = [], {}
+            for 절, 원문, 열쇠 in _회고_제안_읽기(글):
+                순번[절] = 순번.get(절, 0) + 1
+                줄들.append((절, 원문, 열쇠 or "%s#%d" % (절, 순번[절])))
             날 = re.search(r"(\d{4}-\d{2}-\d{2})$", r["폴더"])
-            out.append((d["카드"], 날.group(1) if 날 else "", 줄들))
+            out.append((d["카드"], 날.group(1) if 날 else "", 줄들, {"프로젝트": ctx["item"]["name"], "폴더": r["폴더"]}))
             for 절, 원문, _ in 줄들:
                 위치.setdefault((d["카드"], 원문), (ctx["item"]["name"], ".workflow/%s/11-retro.md" % r["폴더"], r["sha"],
                                                  next(t for n, _, t in _회고_절 if n == 절)))
     return out, 위치
+
+
+def _회고_요약(글):
+    """칸 6 의 요약 — 회고 4절(규칙 후보)·8절(워크플로우 몫) 줄. `{"규칙": [원문], "몫": [원문]}`, 글이 없으면 None."""
+    if 글 is None:
+        return None
+    줄들 = _회고_제안_읽기(글)
+    return {"규칙": [t for n, t, _ in 줄들 if n == "4"], "몫": [t for n, t, _ in 줄들 if n == "8"]}
 
 
 def _구간_값(ctx, 구간, 이름, 캐시):
@@ -4659,7 +4786,8 @@ def read_retro(items, qs):
             줄, 건너뜀 = _변경_칸(ctx, 시작, 끝)
             회, 위 = _회고_줄들(ctx, ds)
             행 = [{"카드": d["카드"], "제목": d["제목"], "폴더": r["폴더"], "날짜": (re.search(r"(\d{4}-\d{2}-\d{2})$", r["폴더"]) or [None, ""])[1],
-                  "커밋": r["sha"], "글": _본문(ctx, r, "11-retro.md"), "막힘": _막힘_글(d), "비용": _비용_글(ctx, r)}
+                  "커밋": r["sha"], "글": _본문(ctx, r, "11-retro.md"), "막힘": _막힘_글(d), "비용": _비용_글(ctx, r),
+                  "경로": ".workflow/%s/11-retro.md" % r["폴더"], "요약": _회고_요약(_본문(ctx, r, "11-retro.md"))}
                  for d in ds for r in d["실행"]]
         except Exception as e:                       # 한 프로젝트의 실패가 다른 프로젝트 읽기를 막지 않는다
             자료["오류"].append("%s: 못 읽음 — %s" % (item["name"], str(e) or type(e).__name__))
@@ -4683,15 +4811,58 @@ def read_retro(items, qs):
                 z["사례"].append(d["카드"])
     자료["멈춤"] = sorted(종류.values(), key=lambda z: (-z["수"], z["종류"]))
     자료["변경"]["줄"] = 변경
-    for z in _제안_진행(_제안_묶기(회고들), 채택, 변경, dt.date.today()):
+    진행 = _제안_진행(_제안_묶기(회고들), 채택, 변경, dt.date.today())
+    for z in 진행:
         카드, 열쇠 = z["출처"][0]
         프로젝트, 경로, 커밋, 종류_ = 위치.get((카드, z["원문"]), (None, None, None, None))
         z["종류"] = 종류_ or ""
         z["양식"] = ({"프로젝트": 프로젝트, "pick": 항목_열쇠(_항목(종류_, 카드, "11", z["새로나옴"], z["원문"], 경로, 커밋, "이력"))}
                    if not z["채택"] and 프로젝트 else None)
+    검토 = _검토_자료(items)
+    자료["검토"] = {k: 검토[k] for k in ("까닭", "건너뜀", "hq")}
+    for z in 검토_입히기(진행, 검토["기록"], 채택):
+        if z["양식"]:
+            z["양식"] = dict(z["양식"], retro=next(("%s %s" % (x["카드"], x["열쇠"]) for x in z["상세"] if re.fullmatch(r"R-\d+", x["열쇠"] or "")), ""))
         자료["제안"].append(z)
     자료["회고"] = 회고줄
     return 자료, ""
+
+
+def _검토_글(path):
+    """hq 의 검토 기록 글 — `(글 또는 None(파일 없음), 못 읽은 까닭)`. 원격 끝이 있고 거울이 있으면 거울의 그 끝에서, 아니면 작업 사본에서 읽는다."""
+    끝 = (REMOTE.get(os.path.abspath(path)) or {}).get("끝")
+    거울 = _거울_경로(path)
+    if 끝 and os.path.isdir(거울):
+        r = _원격_git(거울, "-c", "core.quotepath=false", "ls-tree", "--name-only", 끝, "--", 검토_경로)
+        if r.returncode:
+            return None, _끝줄(r)
+        if not r.stdout.strip():
+            return None, ""
+        r = _원격_git(거울, "show", "%s:%s" % (끝, 검토_경로))
+        return (r.stdout, "") if r.returncode == 0 else (None, _끝줄(r))
+    try:
+        with open(os.path.join(path, 검토_경로), encoding="utf-8") as f:
+            return f.read(), ""
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, UnicodeDecodeError) as e:
+        return None, str(e) or type(e).__name__
+
+
+def _검토_자료(items):
+    """보는 목록의 hq 에서 읽은 검토 기록 — `{기록, 까닭: [안내 줄], 건너뜀, hq: 있음 여부}`. 예외를 내지 않는다.
+    읽지 못하면 빈 기록이라 모든 제안이 미검토로 남는다(보관이 사라지는 쪽으로 실패하지 않는다)."""
+    hq = next((i for i in items if i["name"] == "hq"), None)
+    if hq is None:
+        return {"기록": {}, "까닭": ["검토 기록을 읽을 hq 가 보는 목록에 없다"], "건너뜀": 0, "hq": False}
+    try:
+        글, 까닭 = _검토_글(hq["path"])
+    except Exception as e:                           # noqa: BLE001 — 검토 기록이 회고 화면을 죽이지 않는다
+        글, 까닭 = None, str(e) or type(e).__name__
+    if 까닭:
+        return {"기록": {}, "까닭": ["검토 기록을 읽지 못함 — %s" % 까닭], "건너뜀": 0, "hq": True}
+    r = 검토_읽기(글)
+    return {"기록": r["기록"], "까닭": ["검토 기록에서 형식이 다른 줄 %d개를 건너뜀" % r["건너뜀"]] if r["건너뜀"] else [], "건너뜀": r["건너뜀"], "hq": True}
 
 
 _회고_CSS = """.rt-lv { display:inline-block; min-width:44px; padding:2px 6px; border-radius:4px; text-align:center; }
@@ -4712,13 +4883,18 @@ def render_retro(qs, 자료, 까닭):
     qs = _비용품질_인자(qs)
     v = lambda k: (qs.get(k) or [""])[0]          # noqa: E731
     눌림 = v("period") if v("period") in _신호_기간_이름 else ("week" if v("period") or not (v("from") or v("to")) else "")
+    보기 = "보관함" if v("보기") == "보관함" else ""
     거른 = {k: v(k) for k in ("p",) if v(k)}
+    if 보기:
+        거른["보기"] = 보기
     단추 = "".join('<a href="/retro?%s" aria-pressed="%s">%s</a>' % (
         esc(urllib.parse.urlencode(dict(거른, period=k))), "true" if k == 눌림 else "false", 글) for k, 글 in _신호_기간_이름.items())
     고르개 = ('<form method="get" action="/retro"><select name="p" aria-label="프로젝트"><option value="">모든 프로젝트</option>%s</select>'
-           '<input type="hidden" name="period" value="%s"><button type="submit">보기</button></form>'
+           '<input type="hidden" name="period" value="%s">%s<button type="submit">보기</button></form>'
            % ("".join('<option value="%s"%s>%s</option>' % (esc(n, quote=True), " selected" if n == v("p") else "", esc(n)) for n in 자료.get("프로젝트들", [])),
-              esc(눌림 or "week", quote=True)))
+              esc(눌림 or "week", quote=True), '<input type="hidden" name="보기" value="보관함">' if 보기 else ""))
+    기간인자 = {k: v(k) for k in ("p",) if v(k)}
+    기간인자.update({"period": 눌림} if 눌림 else {k: v(k) for k in ("from", "to") if v(k)})
     parts = ['<div class="sg-top"><h1>%s</h1><div class="sg-pg" role="group" aria-label="기간">%s</div>%s'
              '<span class="sg-hint">기간을 바꾸면 여섯 칸이 모두 바뀐다</span></div>' % (esc(화면이름["retro"]), 단추, 고르개)]
     if 까닭 or 자료.get("기간까닭"):
@@ -4765,21 +4941,68 @@ def render_retro(qs, 자료, 까닭):
             '<tr><td>%s</td><td data-k="%s">%d</td><td>%s</td><td data-k="%s">%s</td></tr>' % (
                 esc(z["종류"]), esc("멈춤:%s:수" % z["종류"], quote=True), z["수"], esc(", ".join(z["사례"])),
                 esc("멈춤:%s:처방" % z["종류"], quote=True), esc(z["처방"])) for z in 자료["멈춤"]))
-    # 4. 반복 지적에서 규칙까지
+    # 4. 반복 지적에서 규칙까지 — 기본은 미검토 묶음, 「보관함」은 검토 기록에 있거나 카드로 이어진 묶음
     칸4 = ""
     if 자료["제안"]:
-        행 = []
-        for z in 자료["제안"]:
-            양식 = z.get("양식")
-            만들기 = ('<form method="post" action="/p/%s/make-card"><input type="hidden" name="pick" value="%s">'
-                   '<input name="title" placeholder="제목" required><input name="slug" placeholder="파일 이름(영문 소문자)" required>'
-                   '<button type="submit">카드로 만들기</button></form>' % (esc(urllib.parse.quote(양식["프로젝트"], safe=""), quote=True), esc(양식["pick"], quote=True))
-                   if 양식 else "—")
-            행.append("<tr><td>%s</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s%s</td><td>%s</td></tr>" % (
-                esc(z["원문"]), z["근거수"], esc(z["새로나옴"]), esc(z["채택"] or "—"), "예" if z["반영"] else "—",
-                "예" if z["효과"] else "—", ' <span class="rt-warn">오래 머묾</span>' if z["경고"] else "", 만들기))
-        칸4 = ("<table class=\"sg-t\"><thead><tr><th>제안</th><th>근거 수</th><th>새로 나옴</th><th>채택</th><th>반영</th><th>효과 확인</th><th>카드로 만들기</th></tr></thead>"
-             "<tbody>%s</tbody></table>" % "".join(행))
+        검토 = 자료.get("검토") or {"까닭": [], "hq": False}
+        미검토 = [z for z in 자료["제안"] if z["미검토수"]]
+        보관 = [z for z in 자료["제안"] if not z["미검토수"]]
+        고리 = lambda 값, 글, n: '<a href="/retro?%s" aria-pressed="%s">%s %d</a>' % (          # noqa: E731
+            esc(urllib.parse.urlencode(dict(기간인자, **({"보기": 값} if 값 else {})))), "true" if 보기 == 값 else "false", 글, n)
+        칸4 = '<div class="sg-pg" role="group" aria-label="검토">%s%s</div>' % (고리("", "미검토", len(미검토)), 고리("보관함", "보관함", len(보관)))
+        칸4 += "".join('<p class="rt-sub">%s</p>' % esc(x) for x in 검토["까닭"])
+
+        def 제목칸(z):
+            글 = esc(z["원문"]) + (' <span class="rt-warn">반영 뒤 재발</span>' if z.get("재발") else "")
+            if z["묶음이름"]:
+                글 = "<b>%s</b><ul>%s</ul>" % (글, "".join("<li>%s</li>" % esc(t) for t in z["원문들"]))
+            return 글
+
+        def 판정양식(z):
+            출처 = "".join('<input type="hidden" name="출처" value="%s">' % esc("\x1f".join((s["프로젝트"] or "", s["폴더"] or "", s["열쇠"] or "")), quote=True)
+                         for s in z["출처상태"] if s["판정"] is None)
+            묶 = '<input type="hidden" name="묶음" value="%s">' % esc(z["묶음이름"], quote=True) if z["묶음이름"] else ""
+
+            def 하나(판정, 안):
+                확인 = "검토 기록에 %d줄(%s)을 원격 저장소에 올린다" % (z["미검토수"], 판정)
+                return ('<form method="post" action="/p/hq/retro-review" onsubmit="return confirm(%s)"><input type="hidden" name="판정" value="%s">%s%s%s'
+                        '<button type="submit">%s</button></form>' % (esc(json.dumps(확인, ensure_ascii=False), quote=True), esc(판정, quote=True), 출처, 묶, 안, esc(판정)))
+            return 하나("넘김", '<input name="까닭" placeholder="까닭" required>') + 하나("지켜봄", "")
+
+        if not 보기:
+            행 = []
+            for z in 미검토:
+                양식 = z.get("양식")
+                만들기 = ('<form method="post" action="/p/%s/make-card"><input type="hidden" name="pick" value="%s">%s'
+                       '<input name="title" placeholder="제목" required><input name="slug" placeholder="파일 이름(영문 소문자)" required>'
+                       '<button type="submit">카드로 만들기</button></form>' % (
+                           esc(urllib.parse.quote(양식["프로젝트"], safe=""), quote=True), esc(양식["pick"], quote=True),
+                           '<input type="hidden" name="retro" value="%s">' % esc(양식["retro"], quote=True) if 양식.get("retro") else "")
+                       if 양식 else "—")
+                행.append("<tr><td>%s</td><td>%d</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s%s</td><td>%s</td>%s</tr>" % (
+                    제목칸(z), z["근거수"], z["프로젝트수"], esc(z["새로나옴"]), esc(z["마지막"]), esc("미검토 %d / 전체 %d" % (z["미검토수"], len(z["출처상태"]))),
+                    esc(z["채택"] or "—"), "예" if z["반영"] else "—", "예" if z["효과"] else "—",
+                    ' <span class="rt-warn">오래 머묾</span>' if z["경고"] else "", 만들기, "<td>%s</td>" % 판정양식(z) if 검토["hq"] else ""))
+            if 행:
+                칸4 += ("<table class=\"sg-t\"><thead><tr><th>제안</th><th>카드 수</th><th>프로젝트 수</th><th>처음</th><th>마지막</th><th>검토</th><th>채택</th><th>반영</th>"
+                       "<th>효과 확인</th><th>카드로 만들기</th>%s</tr></thead><tbody>%s</tbody></table>" % ("<th>판정</th>" if 검토["hq"] else "", "".join(행)))
+            else:
+                칸4 += '<p class="rt-empty">미검토 제안 없음 — 보관함 %d건</p>' % len(보관)
+        else:
+            거름 = v("판정") if v("판정") in 검토_판정 else ""
+            칸4 += '<div class="sg-pg" role="group" aria-label="판정">%s</div>' % "".join(
+                '<a href="/retro?%s" aria-pressed="%s">%s</a>' % (esc(urllib.parse.urlencode(dict(기간인자, 보기="보관함", **({"판정": k} if k else {})))),
+                                                               "true" if k == 거름 else "false", esc(k or "모두")) for k in ("",) + 검토_판정)
+            고른 = [z for z in 보관 if not 거름 or any((x["판정"] or "").startswith(거름) for x in z["출처상태"])]
+            모음 = lambda z, k: " · ".join(dict.fromkeys(str(x[k]) for x in z["출처상태"] if x[k])) or "—"      # noqa: E731
+            행 = ["<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td>%d</td><td>%s</td><td>%s</td></tr>" % (
+                제목칸(z), esc(모음(z, "판정")), esc(모음(z, "검토날")), esc(모음(z, "이음")), esc(모음(z, "까닭")), z["근거수"], z["프로젝트수"],
+                esc(z["새로나옴"]), esc(z["마지막"])) for z in 고른]
+            if 행:
+                칸4 += ("<table class=\"sg-t\"><thead><tr><th>제안</th><th>판정</th><th>검토한 날</th><th>이은 카드나 기록</th><th>까닭</th><th>카드 수</th>"
+                       "<th>프로젝트 수</th><th>처음</th><th>마지막</th></tr></thead><tbody>%s</tbody></table>" % "".join(행))
+            else:
+                칸4 += '<p class="rt-empty">%s</p>' % ("이 판정의 보관 제안 없음" if 보관 else "보관한 제안이 아직 없음")
     # 5. 바꾼 것의 효과
     칸5 = ""
     if 자료["변경"]["줄"]:
@@ -4795,10 +5018,17 @@ def render_retro(qs, 자료, 까닭):
     # 6. 이 기간의 회고
     칸6 = ""
     for x in 자료["회고"]:
-        본문 = '<pre>%s</pre>' % esc(x["글"]) if x["글"] is not None else 비었음
-        칸6 += ('<details class="rt"><summary><b>%s</b> %s %s <code>%s</code> <span data-k="%s">%s</span> <span data-k="%s">%s</span></summary>%s</details>' % (
+        요약 = x.get("요약")
+        본문, 요약글 = 비었음, ""
+        if x["글"] is not None:
+            요약 = 요약 or {"규칙": [], "몫": []}
+            줄 = ["<li>규칙 후보: %s</li>" % esc(t) for t in 요약["규칙"]] + ["<li>워크플로우 몫: %s</li>" % esc(t) for t in 요약["몫"]]
+            본문 = '%s<details><summary>원문</summary><pre>%s</pre></details>' % ("<ul>%s</ul>" % "".join(줄) if 줄 else "", esc(x["글"]))
+            요약글 = ' <span data-k="%s">%s</span> <code>%s</code>' % (esc("회고:%s:요약" % x["카드"], quote=True),
+                                                                   esc("규칙 후보 %d줄 · 워크플로우 몫 %d줄" % (len(요약["규칙"]), len(요약["몫"]))), esc(x.get("경로", "")))
+        칸6 += ('<details class="rt"><summary><b>%s</b> %s %s <code>%s</code> <span data-k="%s">%s</span> <span data-k="%s">%s</span>%s</summary>%s</details>' % (
             esc(x["제목"]), esc(x["카드"]), esc(x["날짜"]), esc(x["커밋"][:7]), esc("회고:%s:막힘" % x["카드"], quote=True), esc(x["막힘"]),
-            esc("회고:%s:비용" % x["카드"], quote=True), esc(x["비용"]), 본문))
+            esc("회고:%s:비용" % x["카드"], quote=True), esc(x["비용"]), 요약글, 본문))
     칸들 = [("핵심 지표", "".join(칸1)), ("단계별 표", 칸2), ("멈춤 원인", 칸3),
           ("반복 지적에서 규칙까지", 칸4), ("바꾼 것의 효과", 칸5), ("이 기간의 회고", 칸6)]
     for i, (제목, 본문) in enumerate(칸들, 1):
@@ -7641,14 +7871,15 @@ def 배경에_더하기(글, 줄들):
     return "".join(ls[:자리] + [l + "\n" for l in 줄들] + ls[자리:])
 
 
-def 카드_초안(제목, 항목들, 오늘):
-    """카드 틀(`docs/backlog/_템플릿.md`)을 따르는 아이디어 카드 글. 크기·사람이 하면은 비운다. 원문은 두 칸 들여 「## 배경」 안에."""
+def 카드_초안(제목, 항목들, 오늘, 회고제안=""):
+    """카드 틀(`docs/backlog/_템플릿.md`)을 따르는 아이디어 카드 글. 크기·사람이 하면은 비운다. 원문은 두 칸 들여 「## 배경」 안에.
+    `회고제안`(`<회고 카드> R-n`)이 있으면 머리말 `기능:` 뒤에 `회고제안:` 한 줄을 더한다 — 회고 화면이 그 제안을 채택으로 센다."""
     배경 = []
     for x in 항목들:
         배경 += 배경_줄들(x)
-    return ("---\n상태: 아이디어\n크기:\n갱신: %s\n시나리오:\n요소:\n완료기준:\n선행:\n되돌리기:\n기능:\n---\n# %s\n\n"
+    return ("---\n상태: 아이디어\n크기:\n갱신: %s\n시나리오:\n요소:\n완료기준:\n선행:\n되돌리기:\n기능:\n%s---\n# %s\n\n"
             "## 배경\n\n%s\n\n## 사람이 하면\n\n## 원하는 것 — 최소한\n\n## 시작점 — 실재를 확인한 경로\n\n"
-            "## 범위 밖\n\n## 완료 조건\n") % (오늘, " ".join(제목.split()), "\n".join(배경))
+            "## 범위 밖\n\n## 완료 조건\n") % (오늘, "회고제안: %s\n" % 회고제안 if 회고제안 else "", " ".join(제목.split()), "\n".join(배경))
 
 
 def 픽_펼치기(값들):
@@ -7683,12 +7914,15 @@ def 카드_입력_검사(item, 항목들, form, items, 오늘):
     대상 = next((p for p in items if p["name"] == 이름), None)
     if 대상 is None:
         까닭.append("보는 목록에 없는 프로젝트 — %s" % 이름)
+    회고제안 = " ".join(g("retro").split())
+    if 회고제안 and not re.fullmatch(r"\S+ R-\d+", 회고제안):
+        까닭.append("회고 제안 열쇠는 「<회고 카드> R-n」 모양이어야 한다")
     파일 = "ISSUE-%s-%s.md" % (slug, 오늘)
     if 대상 is not None and re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", slug):
         그림 = REMOTE.get(os.path.abspath(대상["path"])) or {}
         if os.path.exists(os.path.join(대상["path"], "docs", "backlog", 파일)) or 파일 in (그림.get("카드") or {}):
             까닭.append("같은 이름 카드가 있다 — 이름을 바꾸라")
-    return list(dict.fromkeys(까닭)), {"고른": 고른, "제목": 제목, "대상": 대상, "파일": 파일}
+    return list(dict.fromkeys(까닭)), {"고른": 고른, "제목": 제목, "대상": 대상, "파일": 파일, "회고제안": 회고제안}
 
 
 def _카드_커밋(project, tip, rel, msg, 내용=None):
@@ -7996,13 +8230,14 @@ def 검토요약_갱신(items):
             pass
 
 
-def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, 요청=None, 선언=None):
+def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, 요청=None, 선언=None, 덧붙이기=None):
     """새 카드 파일 하나만 원격 기준 가지 끝 위에 커밋해 올린다. {"결과": 올림 | 올리지 못함 | 원격 없음, "까닭", "커밋"}.
     `승격=True` 면 새 파일이 아니라 원격 끝의 그 카드(아이디어일 때만)에서 `상태:` 줄만 대기로 바꿔 올린다. `잇기` 가 줄 목록이면 원격 끝의 그 카드 「## 배경」 끝에 그 줄들을 더해 올린다
     (카드가 없으면 「원격에 없음」, 배경 절이 없으면 「올리지 못함」). `선언` 이 `SC-nn` 이면 카드가 아니라 원격 끝의 그 시나리오 파일과 `docs/plan/README.md` 색인의 상태를 「완료」로 바꾼
 두 파일만 한 커밋으로 올린다(원격 끝 상태가 확정·구현 중이 아니면 「선언 못 함」). `승격` 은 카드가 시나리오에 묶였으면 원격 끝 시나리오가 확정·구현 중일 때만(아니면 「시나리오 승인 전」). `요청` 이 `(종류, 글)` 이면 카드가 아니라 요청 파일
     `docs/backlog/_요청/<카드>.json` 하나를 그 글로 새로 쓰거나 덮어쓴다(원격 끝의 다른 파일은 그대로). 결과에 「이미 아이디어 아님」(까닭=원격 끝의 상태)·
-    「원격에 없음」 이 더 있다. 예외를 내지 않고, 이 기계의 카드 파일은 건드리지 않는다. 밀리면 다시 받아 최대 3번(원격 이력은 다시 쓰지 않는다)."""
+    「원격에 없음」 이 더 있다. `덧붙이기` 가 줄 목록이면 카드가 아니라 원격 끝의 회고 검토 기록 `docs/retro/reviewed.jsonl`(없으면 빈 글) 끝에 그 줄들을 더한
+    그 파일 하나만 올린다(`파일이름` 은 쓰지 않는다). 예외를 내지 않고, 이 기계의 카드 파일은 건드리지 않는다. 밀리면 다시 받아 최대 3번(원격 이력은 다시 쓰지 않는다)."""
     def 끝(결과, 까닭="", 커밋=""):
         return {"결과": 결과, "까닭": 까닭, "커밋": 커밋}
     try:
@@ -8021,11 +8256,14 @@ def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, �
                 return 끝("올리지 못함", "GitHub 계정 %s 의 토큰을 얻지 못함" % account.strip())
             env["GH_TOKEN"] = token
         카드 = 파일이름.removesuffix(".md")
-        rel = "docs/plan/" if 선언 is not None else "docs/backlog/_요청/%s.json" % 카드 if 요청 is not None else "docs/backlog/" + 파일이름
+        rel = ("docs/plan/" if 선언 is not None else 검토_경로 if 덧붙이기 is not None else "docs/backlog/_요청/%s.json" % 카드 if 요청 is not None
+               else "docs/backlog/" + 파일이름)
         제목 = ("시나리오: " + 선언 + " 완료 선언 — 보드의 완료 선언" if 선언 is not None else
+              "회고 검토: 검토 기록 %d줄 — 보드의 회고 판정" % len(덧붙이기) if 덧붙이기 is not None else
               "작업목록: %s 요청 — 보드의 " + 요청[0] if 요청 is not None else "작업목록: %s 출처 이음 — 보드의 이 카드에 잇기" if 잇기 is not None else
               "작업목록: %s 대기로 올림 — 보드의 대기로 올리기" if 승격 else "작업목록: %s 새 카드 — 보드의 카드로 만들기")
         msg = ((제목 + "\n\nLoop-Scenario: %s\nLoop-Card-Host: %s") % (선언, os.uname().nodename) if 선언 is not None
+               else 제목 + "\n\nLoop-Card-Host: %s" % os.uname().nodename if 덧붙이기 is not None
                else (제목 + "\n\nLoop-Card: %s\nLoop-Card-Host: %s") % (카드, 카드, os.uname().nodename))
         까닭 = "원격이 계속 움직여 올리지 못함"
         for _ in range(3):
@@ -8048,7 +8286,15 @@ def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, �
             if r.returncode:
                 return 끝("올리지 못함", _끝줄(r))
             내용, 커밋_rel = None, rel
-            if 요청 is not None:
+            if 덧붙이기 is not None:
+                옛 = ""
+                if r.stdout.strip():
+                    r = _원격_git(project, "show", "%s:%s" % (tip, rel))
+                    if r.returncode:
+                        return 끝("올리지 못함", _끝줄(r))
+                    옛 = r.stdout
+                내용 = 옛 + ("\n" if 옛 and not 옛.endswith("\n") else "") + "".join(l + "\n" for l in 덧붙이기)
+            elif 요청 is not None:
                 내용 = 요청[1]
             elif 선언 is not None:
                 이름들 = r.stdout.splitlines()
@@ -8124,7 +8370,7 @@ def _카드만들기_처리(서버, item, items, form):
             서버._그리기(improve_page(item, {}, items, {"까닭들": 까닭들}), 400)
             return
         대상, 파일 = 값["대상"], 값["파일"]
-        글 = 카드_초안(값["제목"], 값["고른"], 오늘)
+        글 = 카드_초안(값["제목"], 값["고른"], 오늘, 값["회고제안"])
         try:
             os.makedirs(os.path.join(대상["path"], "docs", "backlog"), exist_ok=True)
             with open(os.path.join(대상["path"], "docs", "backlog", 파일), "x", encoding="utf-8") as f:
@@ -8132,6 +8378,7 @@ def _카드만들기_처리(서버, item, items, form):
         except OSError as e:
             서버._그리기(improve_page(item, {}, items, {"까닭들": ["카드 파일을 쓰지 못함 — %s" % e]}), 500)
             return
+        저장_비우기()          # 원격이 없는 프로젝트는 커밋하지 않은 새 카드가 잠깐 저장 열쇠를 바꾸지 않는다 — 회고 화면이 채택을 다시 읽게
         r = 카드_올리기(대상["path"], 파일, 글)
         _올린_뒤_그림(대상["path"], r)
         줄 = "카드를 만들었다 — %s/%s" % (대상["name"], 파일)
@@ -8401,13 +8648,62 @@ def _완료선언_처리(서버, item, items, form):
         서버.send_error(500, "Internal Error", "완료 선언 실패 — %s" % (str(e) or type(e).__name__))
 
 
+def _회고검토_처리(서버, item, items, form):
+    """`POST /p/hq/retro-review` — 회고 화면 칸 4 의 「넘김」·「지켜봄」. 검사(판정·까닭·출처 모양·주소가 hq) → hq 원격 끝 위에
+    검토 기록 한 파일만, 고른 묶음의 미검토 출처마다 한 줄씩 덧붙인 커밋 하나를 올린다 → 결과 한 줄과 회고 화면 고리. 이 기기 사본은 쓰지 않는다.
+    검사에서 하나라도 어긋나면 400 과 까닭이고 아무것도 올리지 않는다."""
+    esc = html.escape
+
+    def 보이기(줄들, status=200):
+        본문 = "".join("<p>%s</p>" % esc(x) for x in 줄들) + '<p><a href="/retro">← %s</a></p>' % esc(화면이름["retro"])
+        서버._그리기(FILE_TEMPLATE.replace('<a href="board.html">← 보드</a>', '<a href="/">← %s</a>' % 화면이름["home"]) % {
+            "name": esc(화면이름["retro"]), "body": 본문}, status)
+    try:
+        g = lambda k: (form.get(k) or [""])[0].strip()          # noqa: E731
+        까닭, 줄들 = [], []
+        if item["name"] != "hq":
+            까닭.append("검토 기록은 hq 에만 쓴다 — 주소의 프로젝트가 %s" % item["name"])
+        판정 = g("판정")
+        if 판정 not in ("넘김", "지켜봄"):
+            까닭.append("판정은 넘김·지켜봄 중 하나여야 한다 — %s" % (판정 or "비었음"))
+        출처들 = [x for x in form.get("출처") or [] if x.strip()]
+        if not 출처들:
+            까닭.append("출처가 없다")
+        for x in 출처들:
+            칸 = x.split("\x1f")
+            if len(칸) != 3 or not all(c.strip() for c in 칸) or not re.fullmatch(r"R-\d+|\d+#\d+", 칸[2].strip()):
+                까닭.append("출처 모양이 틀렸다 — 프로젝트·실행 폴더·제안 열쇠 셋이어야 한다")
+                continue
+            d = {"프로젝트": 칸[0].strip(), "폴더": 칸[1].strip(), "열쇠": 칸[2].strip(), "날": dt.date.today().isoformat(), "판정": 판정 or "지켜봄"}
+            for k in ("까닭", "묶음"):
+                if g(k):
+                    d[k] = g(k)
+            틀림 = 검토_줄_검사(d) if 판정 in ("넘김", "지켜봄") else ""
+            if 틀림:
+                까닭.append(틀림)
+            줄들.append(검토_줄_글(d))
+        if 까닭:
+            보이기(list(dict.fromkeys(까닭)), 400)
+            return
+        r = 카드_올리기(item["path"], 검토_경로, 덧붙이기=줄들)
+        _올린_뒤_그림(item["path"], r)
+        if r["결과"] == "올림":
+            보이기(["검토 기록에 %d줄을 원격 저장소에 올림(커밋 %s)" % (len(줄들), r["커밋"][:7])])
+        elif r["결과"] == "원격 없음":
+            보이기(["원격 없음 — 올리지 않았다"])
+        else:
+            보이기(["올리지 못함 — %s" % r["까닭"]])
+    except Exception as e:                              # noqa: BLE001
+        서버.send_error(500, "Internal Error", "회고 판정 실패 — %s" % (str(e) or type(e).__name__))
+
+
 _쓰기_잠금 = threading.Lock()
 쓰기_길 = {"make-card": _카드만들기_처리, "promote": _승격_처리, "link-card": _잇기_처리, "card-request": _요청_처리,
-       "merge": _병합_처리, "declare": _완료선언_처리}      # 보드가 파일을 바꾸는 길의 유일한 목록
+       "merge": _병합_처리, "declare": _완료선언_처리, "retro-review": _회고검토_처리}      # 보드가 파일을 바꾸는 길의 유일한 목록
 
 
 class 보드서버(작업파일서버):
-    """`/` 첫 화면, `/p/<이름>/…` 그 프로젝트 보드와 카드 화면. 요청마다 그 자리에서 그린다. 파일을 쓰는 길은 「병합」(`POST /p/<이름>/merge`)·「완료 선언」(`POST /p/<이름>/declare`) 둘을 더한 여섯이고 — 「카드로 만들기」
+    """`/` 첫 화면, `/p/<이름>/…` 그 프로젝트 보드와 카드 화면. 요청마다 그 자리에서 그린다. 파일을 쓰는 길은 회고 화면의 「넘김」·「지켜봄」(`POST /p/hq/retro-review`, 회고 검토 기록에 줄을 덧붙여 판정한 묶음을 보관함으로)과 「병합」(`POST /p/<이름>/merge`)·「완료 선언」(`POST /p/<이름>/declare`)을 더한 일곱이고 — 「카드로 만들기」
     (`POST /p/<이름>/make-card`)·「대기로 올리기」(`POST /p/<이름>/promote`)·「이 카드에 잇기」(`POST /p/<이름>/link-card`)·내 할 일의 「답 보내고 이어받기」·「이어받기」·「보류로 두기」(`POST /p/<이름>/card-request`) 넷이고, 이 기계(127.0.0.1)의 보드 화면이 보낸 요청만 받는다."""
     extra = None
 
@@ -8809,6 +9105,37 @@ def write_once(backlog, project, every=0, turns_out=None):
     return cards, out
 
 
+def 회고검토_채우기(입력, 저장소="."):
+    """`--회고검토-채우기 <입력.json> [저장소]` — 입력 JSON 배열의 항목마다 검토 기록 한 줄을 그 저장소 `docs/retro/reviewed.jsonl` 끝에 덧붙인다.
+    항목 하나라도 틀리면 한 줄도 쓰지 않고 틀린 항목 번호와 까닭을 찍고 1. 커밋·push 는 하지 않는다(사람이나 세션이 한다)."""
+    try:
+        with open(입력, encoding="utf-8") as f:
+            항목들 = json.load(f)
+    except (OSError, ValueError) as e:
+        print("입력을 읽지 못함 — %s" % e)
+        return 1
+    if not isinstance(항목들, list):
+        print("입력은 JSON 배열이어야 한다")
+        return 1
+    틀림 = [(i, 검토_줄_검사(d)) for i, d in enumerate(항목들, 1)]
+    틀림 = [(i, 까닭) for i, 까닭 in 틀림 if 까닭]
+    if 틀림:
+        for i, 까닭 in 틀림:
+            print("항목 %d: %s" % (i, 까닭))
+        print("아무것도 쓰지 않았다")
+        return 1
+    경로 = os.path.join(저장소, 검토_경로)
+    os.makedirs(os.path.dirname(경로), exist_ok=True)
+    옛 = ""
+    if os.path.exists(경로):
+        with open(경로, encoding="utf-8") as f:
+            옛 = f.read()
+    with open(경로, "a", encoding="utf-8") as f:
+        f.write(("\n" if 옛 and not 옛.endswith("\n") else "") + "".join(검토_줄_글(d) + "\n" for d in 항목들))
+    print("%d줄을 덧붙였다 — %s" % (len(항목들), 경로))
+    return 0
+
+
 def main(argv):
     argv = list(argv)
     if "--연결" in argv:
@@ -8825,6 +9152,12 @@ def main(argv):
             del rest[i:i + 2]
         rest = [x for x in rest if not x.startswith("--")]
         return 연결(rest[0] if rest else ".", 기기, 배차)
+    if "--회고검토-채우기" in argv:
+        rest = [x for x in argv if x != "--회고검토-채우기"]
+        if not rest:
+            print("--회고검토-채우기 뒤에 입력 JSON 파일이 없다")
+            return 1
+        return 회고검토_채우기(rest[0], rest[1] if len(rest) > 1 else ".")
     for flag, run in (("--상주-켜기", 상주_켜기), ("--상주-끄기", 상주_끄기), ("--상주", 상주)):
         if flag in argv:
             return run()
