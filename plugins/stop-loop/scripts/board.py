@@ -13,8 +13,9 @@
 파일이 진실이다. 보드가 파일을 쓰는 길은 일곱뿐이다 — 「카드로 만들기」(개선 거리 화면, 새 아이디어 카드
 파일 하나를 쓰고 원격 기준 가지에 올린다), 「대기로 올리기」(시나리오에 안 묶인 아이디어 카드의 `상태:` 줄만
 대기로 — 승인된 시나리오(확정·구현 중)에 묶인 아이디어 카드도 — 확인 창 뒤에 그 파일 하나만 올린다), 「이 카드에 잇기」(개선 거리 화면, 이미 있는 카드 「## 배경」 끝에 출처 줄만
-더하고 그 파일 하나만 올린다), 「답 보내고 이어받기」·「이어받기」·「보류로 두기」(내 할 일의 멈춘 카드 — 원격 끝에
-`docs/backlog/_요청/<카드>.json` 요청 파일 하나만 올려, 그 카드를 돌던 기기의 상주 배차가 받는다). 그리고 「병합」(PR 검토 화면, 확인 창 뒤에 프로젝트 설정 계정으로 `gh pr merge` 한 번)과 「완료 선언」(원격 끝에 시나리오 파일과 색인의 상태만 완료로 바꾼 커밋 하나),
+더하고 그 파일 하나만 올린다), 「답 보내고 이어받기」·「이어받기」·「보류로 두기」(내 할 일의 멈춘 카드)와
+「고칠 점 보내고 이어받기」(PR 검토 화면의 검토 카드 — 돌던 기기가 07 부터 이어받는다) — 원격 끝에
+`docs/backlog/_요청/<카드>.json` 요청 파일 하나만 올려, 그 카드를 돌던 기기의 상주 배차가 받는다. 그리고 「병합」(PR 검토 화면, 확인 창 뒤에 프로젝트 설정 계정으로 `gh pr merge` 한 번)과 「완료 선언」(원격 끝에 시나리오 파일과 색인의 상태만 완료로 바꾼 커밋 하나),
 회고 화면의 「넘김」·「지켜봄」(확인 창 뒤에 hq 원격 끝의 회고 검토 기록 `docs/retro/reviewed.jsonl` 에 줄만 덧붙인 그 파일 하나를 올린다 — 판정한 묶음은 보관함으로 간다).
 모두 127.0.0.1 에서 이 기계의 보드 화면이 보낸 요청만 받는다.
 상태를 바꾸려면 그 파일의 `상태:` 줄을 고친다(승격은 사람만 한다, `workflows/01-loop-design.md`).
@@ -927,7 +928,7 @@ def human_turns(cards, scenarios, project, todo=(), today=None):
             add("사람이 병합할 PR", c["시나리오"], c["title"], "PR 을 보고 병합한다",
                 _생긴때(project, c), "board.html" if c.get("원격만") else c["file"], c["file"],
                 검토="/p/%s/review?card=%s" % (urllib.parse.quote(name, safe=""), urllib.parse.quote(c["file"], safe="")),
-                요약=검토요약.get((os.path.abspath(project), c["file"])))
+                요약=검토요약.get((os.path.abspath(project), c["file"])), 요청결과=c.get("요청결과"))
         elif c["상태"] == "아이디어" and not c["시나리오"] and not c.get("원격만"):
             add("올리기", "", c["title"], "대기로 올리면 배차가 집는다", _생긴때(project, c), c["file"], c["file"],
                 크기=c["크기"], 기기=c["기기"])
@@ -3323,6 +3324,14 @@ def render_cards(보기, 묶음들, 덧=()):
     return 틀 % {"name": esc(_보기_제목.get(보기, 보기)), "body": "\n".join(parts)}
 
 
+def _마지막_요청_줄(x):
+    """카드 머리말 `요청결과` 한 줄 — 내 할 일 멈춤·병합 항목과 PR 검토 화면이 함께 쓴다. 없으면 빈 글. 값은 이스케이프된다."""
+    if not x:
+        return ""
+    esc = html.escape
+    return '<div class="tm">마지막 요청: %s — %s(%s)</div>' % (esc(str(x.get("종류", ""))), esc(str(x.get("결과", ""))), esc(str(x.get("까닭") or "")))
+
+
 def _병합_칸(t):
     """내 할 일 「사람이 병합할 PR」 줄 아래 요약 — 원격바퀴가 미리 읽은 값만 그린다(첫 화면은 `gh` 를 부르지 않는다). 모든 값은 이스케이프된다."""
     esc = html.escape
@@ -3345,8 +3354,8 @@ def _병합_칸(t):
         고리.append('<a href="%s">검토하고 병합</a>' % esc(t["검토"], quote=True))
     if 요 and str(요.get("주소") or "").startswith("https://"):
         고리.append('<a href="%s">GitHub 에서 보기</a>' % esc(요["주소"], quote=True))
-    return '<div class="treq" style="flex-basis:100%%">%s<div class="tm">%s</div></div>' % (
-        "".join('<div class="tm">%s</div>' % esc(x) for x in 줄), " · ".join(고리))
+    return '<div class="treq" style="flex-basis:100%%">%s%s<div class="tm">%s</div></div>' % (
+        "".join('<div class="tm">%s</div>' % esc(x) for x in 줄), _마지막_요청_줄(t.get("요청결과")), " · ".join(고리))
 
 
 def _선언_칸(t):
@@ -3388,8 +3397,7 @@ def _요청_칸(t):
     action = "/p/%s/card-request" % urllib.parse.quote(t["프로젝트"], safe="")
     조각 = []
     if t.get("요청결과"):
-        x = t["요청결과"]
-        조각.append('<div class="tm">마지막 요청: %s — %s(%s)</div>' % (esc(str(x.get("종류", ""))), esc(str(x.get("결과", ""))), esc(str(x.get("까닭") or ""))))
+        조각.append(_마지막_요청_줄(t["요청결과"]))
     if kind == "돌던 기기를 모름":
         조각.append('<span class="badge b-gray">돌던 기기를 모름</span>')
         return '<div class="treq" style="flex-basis:100%%">%s</div>' % "".join(조각)
@@ -4264,8 +4272,14 @@ def render_signals(qs, 결과, 까닭):
 # 단계·게이트·에이전트·러너가 어디서 사람 손과 시간과 돈을 새게 하나를 본다. 읽기만 한다 — 카드 만들기는 기존 `POST /p/<이름>/make-card` 길이다.
 # 여섯 칸이 모두 같은 카드 묶음(시작한 적이 있는 카드, 기간은 머리말 `갱신`)에서 계산한다. 칸 5 만 변경 표 줄의 날짜로 건다.
 # 멈춘 종류 이름·처방은 `bin/runner.py` 의 `STOP_KIND_RULES`·`stop_kind` 종류 이름의 사본이다 — 보드는 러너를 가져오지 못해(test_board_discipline D01) 바꿀 때 두 곳을 함께 고친다.
-_멈춤_처방 = {"일시적 실패": "다시 시도로 풀릴 멈춤", "범위 밖 파일 변경": "규칙을 바꿀 멈춤", "산출물 형식 오류": "규칙을 바꿀 멈춤",
-          "사람 결정": "규칙을 바꿀 멈춤", "기준 가지 실패": "규칙을 바꿀 멈춤", "기타": "규칙을 바꿀 멈춤"}
+# 처방은 종류마다 할 일 한 문장이다(ISSUE-board-retro-stop-kinds-2026-12-02). 「기계 검사 실패」는 러너 07 게이트가 `stopKind` 로 직접 싣는다.
+_멈춤_처방 = {"일시적 실패": "배차가 한 번 저절로 이어받는다 — 되풀이되면 단계 시간 상한과 기계 부하를 본다",
+          "기계 검사 실패": "실행 폴더의 07 기계 검사 출력 파일에서 실패한 시험을 보고 이어받는다 — 부하 탓이면 그대로 다시 시도한다",
+          "사람 결정": "카드의 정할 것에 답하고 이어받는다",
+          "기준 가지 실패": "기준 가지에서 깨진 검사를 먼저 고치고 다시 인계한다",
+          "범위 밖 파일 변경": "바뀐 파일을 되돌리고, 그 단계 지시나 검증자 규칙에서 막을 자리를 고친다",
+          "산출물 형식 오류": "빈 절이나 못 읽은 판정 파일을 보고 틀이나 위임문을 고친다",
+          "기타": "멈춘이유를 읽고, 되풀이되면 종류를 하나 더 가른다"}
 # 자동 병합을 막은 까닭의 머리 — `bin/runner.py` 의 `merge_reasons`·`HUMAN_REASON`·`IRREVERSIBLE_HEAD` 글의 사본이다. 바꿀 때 두 곳을 함께 고친다.
 _막은_까닭_머리 = ("보호 경로를 건드렸다", "반려가 있었다", "크기가 S 가 아니다", "이어받은 실행이다", "사람 결정 미결이 있다", "되돌리기 어려운 변경")
 _회고_절 = (("3", "3. 되풀이 신호", "되풀이 신호"), ("4", "4. 규칙 후보", "규칙 후보"),
@@ -4655,20 +4669,23 @@ def _단계_표(ds):
              "헛돎": sum(1 for d in ds if st in d["h"]["단계"] and d["h"]["단계"][st]["runs"] > 1)}
         글 = {"반려율": _비율(rj, j), "평균": "%d분" % int(값["평균"] + 0.5) if ms else "—",
              "예상대비": "%.1f배" % 값["예상대비"] if 배 else "—", "이어받기": str(값["이어받기"]), "헛돎": str(값["헛돎"])}
-        막힌, 자리 = [], []
+        막힌, 자리 = [], {}
         for d in ds:
             row = d["h"]["단계"].get(st)
-            조각 = [("반려", d["h"]["판정수"].get(st, {}).get("반려", 0)), ("이어받기", d["h"]["이어받은 실행 단계"].count(st)),
-                  ("회차", row["runs"] if row and row["runs"] > 1 else 0)]
-            까닭 = " · ".join("%s %d" % x for x in 조각 if x[1])
-            if not 까닭:
+            반려, 이어 = d["h"]["판정수"].get(st, {}).get("반려", 0), d["h"]["이어받은 실행 단계"].count(st)
+            runs = row["runs"] if row else 0
+            # 막힌 카드는 반려나 헛돈 회차(이어받아 다시 돈 몫을 뺀 회차)가 있는 카드만 — 03 답 Q1
+            if not 반려 and runs - 1 - 이어 < 1:
                 continue
-            막힌.append((d["카드"], d["제목"], 까닭))
+            조각 = [("반려", 반려), ("이어받기", 이어), ("회차", runs if runs > 1 else 0)]
+            막힌.append((d["카드"], d["제목"], " · ".join("%s %d" % x for x in 조각 if x[1])))
             for r in d["실행"]:
                 for 문장 in _절_항목(_본문(d["ctx"], r, "11-retro.md") or "", "2. 막힌 자리") or []:
-                    if 문장.split(" · ")[0].strip().startswith(st):
-                        자리.append((d["카드"], 문장))
-        줄들.append({"단계": st, "이름": STAGE_NAME.get(st, ""), "값": 값, "글": 글, "진하기": {}, "막힌카드": 막힌, "막힌자리": 자리})
+                    칸 = 문장.split(" · ")
+                    if 칸[0].strip().startswith(st):
+                        자리.setdefault(칸[2].strip() if len(칸) > 2 else 문장, []).append((d["카드"], 문장))
+        묶음 = sorted(({"where": k, "수": len(v), "줄": v} for k, v in 자리.items()), key=lambda g: -g["수"])
+        줄들.append({"단계": st, "이름": STAGE_NAME.get(st, ""), "값": 값, "글": 글, "진하기": {}, "막힌카드": 막힌, "막힌자리": 묶음})
     for 열 in ("반려율", "평균", "예상대비", "이어받기", "헛돎"):
         가장 = max([z["값"][열] or 0 for z in 줄들] or [0])
         for z in 줄들:
@@ -4931,7 +4948,8 @@ def render_retro(qs, 자료, 까닭):
             칸들 = "".join('<span class="rt-lv" data-k="%s" data-lv="%d">%s</span>' % (
                 esc("단계:%s:%s" % (z["단계"], k), quote=True), z["진하기"][k], esc(z["글"][k])) for k, _ in 열)
             막힌 = "".join("<li>%s %s — %s</li>" % (esc(c), esc(t), esc(why)) for c, t, why in z["막힌카드"]) or "<li>막힌 카드 없음</li>"
-            자리 = "".join("<li>%s — %s</li>" % (esc(c), esc(s)) for c, s in z["막힌자리"]) or "<li>기록이 아직 없음</li>"
+            자리 = "".join("<li>%s — %d건<ul>%s</ul></li>" % (esc(g["where"]), g["수"], "".join(
+                "<li>%s — %s</li>" % (esc(c), esc(s)) for c, s in g["줄"])) for g in z["막힌자리"]) or "<li>기록이 아직 없음</li>"
             칸2 += ('<details class="stg" data-st="%s"><summary><b>%s %s</b>%s</summary><p class="rt-sub">막힌 카드</p><ul>%s</ul>'
                   '<p class="rt-sub">막힌 자리</p><ul>%s</ul></details>' % (esc(z["단계"], quote=True), esc(z["단계"]), esc(z["이름"]), 칸들, 막힌, 자리))
     # 3. 멈춤 원인
@@ -8155,20 +8173,33 @@ def _카드_상태_제목(item, 카드):
         return 카드, ""
 
 
+def _카드_머리(item, 카드):
+    """검토 화면용 카드 머리말 — `_카드_상태_제목` 과 같은 순서(원격 그림, 없으면 이 기기 사본). 못 읽으면 빈 사전."""
+    rem = ((REMOTE.get(os.path.abspath(item["path"])) or {}).get("카드") or {}).get(카드)
+    if rem and rem.get("머리말") is not None:
+        return rem["머리말"]
+    try:
+        return front_matter(os.path.join(item["path"], "docs", "backlog", 카드))
+    except (OSError, UnicodeDecodeError):
+        return {}
+
+
 def _검토_고리(name, card):
     if card.get("상태") != "검토":
         return ""
     return '<p><a href="/p/%s/review?card=%s">PR 검토</a></p>' % (urllib.parse.quote(name, safe=""), html.escape(urllib.parse.quote(card["file"], safe=""), quote=True))
 
 
-def render_review(item, 카드, 제목, 상태, 자료):
-    """`GET /p/<이름>/review?card=<카드>` — 완료 조건 표·바뀐 파일·지나온 단계와 반려·사람 결정·막은 까닭과 병합 단추. 모든 값은 이스케이프된다."""
+def render_review(item, 카드, 제목, 상태, 자료, 돈기계="", 요청결과=None):
+    """`GET /p/<이름>/review?card=<카드>` — 완료 조건 표·바뀐 파일·지나온 단계와 반려·사람 결정·막은 까닭과 병합 단추,
+    검토이고 PR 이 열렸으면 「고칠 점 보내고 이어받기」 폼, 카드 `요청결과` 가 있으면 「마지막 요청」 줄. 모든 값은 이스케이프된다."""
     esc = html.escape
     표 = lambda 머리, 줄들: _표_html(머리, 줄들)                    # noqa: E731
     본 = ['<div class="fx"><p><a href="/">%s</a> / <a href="%s">%s</a></p><h1>PR 검토 — %s</h1>' % (
         esc(화면이름["home"]), esc(_주소(item["name"]), quote=True), esc(item["name"]), esc(제목))]
     if 상태 != "검토":
         본.append("<p>검토 카드가 아니다 — 지금 상태 %s</p>" % esc(상태 or "모름"))
+    본.append(_마지막_요청_줄(요청결과))
     if 자료["오류"]:
         본.append("<p>PR 을 읽지 못함 — %s</p>" % esc(자료["오류"]))
     else:
@@ -8201,6 +8232,15 @@ def render_review(item, 카드, 제목, 상태, 자료):
                        esc(카드, quote=True), esc(자료["머리"], quote=True)))
         elif 자료["상태"] in ("MERGED", "CLOSED"):
             본.append("<p>%s</p>" % ("이미 병합됨" if 자료["상태"] == "MERGED" else "닫힘"))
+        if 상태 == "검토" and 자료["상태"] == "OPEN":
+            물음 = "고칠 점을 보내고 %s 배차가 07 부터 이어받게 할까요?" % 돈기계
+            본.append('<form method="post" action="%scard-request" onsubmit="%s"><input type="hidden" name="card" value="%s">'
+                    '<input type="hidden" name="kind" value="고칠 점"><input type="hidden" name="confirm" value="1">'
+                    '<label>고칠 점을 적어 되돌리기<br><textarea rows="3" name="fix" placeholder="예: 공지 목록의 날짜 형식을 다른 화면과 맞춘다"></textarea></label>'
+                    '<p>되돌린 말은 그 카드의 요청 파일로 GitHub 에 올라가고, 돌던 기기의 배차가 07 부터 이어받는다.</p>'
+                    '<button type="submit">고칠 점 보내고 이어받기</button></form>'
+                    % (esc(_주소(item["name"]), quote=True), esc("return confirm(%s)" % json.dumps(물음, ensure_ascii=False), quote=True),
+                       esc(카드, quote=True)))
     본.append("</div>")
     return _기능_틀() % {"name": esc("PR 검토 — " + 제목), "body": "".join(본)}
 
@@ -8523,7 +8563,7 @@ def _승격_처리(서버, item, items, form):
 
 
 def _요청_처리(서버, item, items, form):
-    """`POST /p/<이름>/card-request` — 확인 값·카드 이름·원격 거울의 그 카드 상태와 단추 종류·(답이면) 정할 것 일치와 고른 안을 검사 →
+    """`POST /p/<이름>/card-request` — 확인 값·카드 이름·원격 거울의 그 카드 상태와 단추 종류·(답이면) 정할 것 일치와 고른 안·(고칠 점이면) 검토 상태·돈기계·글을 검사 →
     원격 끝 위에 요청 파일 하나만 올리기 → 결과 줄. 이 기기 파일은 쓰지 않는다. 어긋나면 400 과 까닭 줄이고 아무것도 올리지 않는다."""
     def g(k):
         return (form.get(k) or [""])[0]
@@ -8533,7 +8573,7 @@ def _요청_처리(서버, item, items, form):
         서버._그리기(FILE_TEMPLATE % {"name": "카드 요청", "body": 본문}, 상태)
     try:
         파일, 종류 = g("card"), g("kind")
-        if g("confirm") != "1" or not re.fullmatch(r"[^/\\\0]+\.md", 파일) or 파일.startswith(".") or 종류 not in ("답", "이어받기", "보류로 두기"):
+        if g("confirm") != "1" or not re.fullmatch(r"[^/\\\0]+\.md", 파일) or 파일.startswith(".") or 종류 not in ("답", "이어받기", "보류로 두기", "고칠 점"):
             보이기("확인한 요청이 아니거나 카드 이름·종류가 이상하다 — 올리지 않았다", 400)
             return
         그림 = REMOTE.get(os.path.abspath(item["path"])) or {}
@@ -8542,9 +8582,21 @@ def _요청_처리(서버, item, items, form):
             보이기("원격 거울에 그 카드가 없다 — 화면을 다시 열라", 400)
             return
         c = _카드_만들기(파일, rem["title"], rem["머리말"])
+        고칠 = None
+        if 종류 == "고칠 점":                      # PR 검토 화면 — 보류 카드의 단추가 아니라 검토 카드에 대한 요청이다
+            고칠 = g("fix")
+            if c["상태"] != "검토":
+                보이기("원격 거울에서 그 카드가 검토 상태가 아니다(지금 %s) — 화면을 다시 열라" % (c["상태"] or "모름"), 400)
+                return
+            if not c["돈기계"].strip():
+                보이기("그 카드를 돌던 기기를 모른다 — 올리지 않았다", 400)
+                return
+            if not 고칠.strip():
+                보이기("고칠 점이 비었다 — 올리지 않았다", 400)
+                return
         단추 = 단추_종류(c)
-        허락 = {"답": ("답하기",), "이어받기": ("이어받기",), "보류로 두기": ("답하기", "이어받기", "보류로 두기")}[종류]
-        if 단추 not in 허락:
+        허락 = {"답": ("답하기",), "이어받기": ("이어받기",), "보류로 두기": ("답하기", "이어받기", "보류로 두기")}.get(종류)
+        if 허락 is not None and 단추 not in 허락:
             보이기("이 카드에는 그 단추가 없다 — 지금 단추: %s — 화면을 다시 열라" % (단추 or "없음"), 400)
             return
         답 = None
@@ -8569,6 +8621,8 @@ def _요청_처리(서버, item, items, form):
         body = {"카드": 파일, "종류": 종류, "번호": 번호, "때": dt.datetime.now().isoformat(timespec="seconds"), "보낸곳": os.uname().nodename}
         if 답 is not None:
             body["답"] = 답
+        if 고칠 is not None:
+            body["고칠 점"] = 고칠
         r = 카드_올리기(item["path"], 파일, 요청=(종류, json.dumps(body, ensure_ascii=False, indent=1) + "\n"))
         _올린_뒤_그림(item["path"], r)
         if r["결과"] == "올림":
@@ -8704,7 +8758,7 @@ _쓰기_잠금 = threading.Lock()
 
 class 보드서버(작업파일서버):
     """`/` 첫 화면, `/p/<이름>/…` 그 프로젝트 보드와 카드 화면. 요청마다 그 자리에서 그린다. 파일을 쓰는 길은 회고 화면의 「넘김」·「지켜봄」(`POST /p/hq/retro-review`, 회고 검토 기록에 줄을 덧붙여 판정한 묶음을 보관함으로)과 「병합」(`POST /p/<이름>/merge`)·「완료 선언」(`POST /p/<이름>/declare`)을 더한 일곱이고 — 「카드로 만들기」
-    (`POST /p/<이름>/make-card`)·「대기로 올리기」(`POST /p/<이름>/promote`)·「이 카드에 잇기」(`POST /p/<이름>/link-card`)·내 할 일의 「답 보내고 이어받기」·「이어받기」·「보류로 두기」(`POST /p/<이름>/card-request`) 넷이고, 이 기계(127.0.0.1)의 보드 화면이 보낸 요청만 받는다."""
+    (`POST /p/<이름>/make-card`)·「대기로 올리기」(`POST /p/<이름>/promote`)·「이 카드에 잇기」(`POST /p/<이름>/link-card`)·내 할 일의 「답 보내고 이어받기」·「이어받기」·「보류로 두기」와 PR 검토 화면의 「고칠 점 보내고 이어받기」(`POST /p/<이름>/card-request`) 넷이고, 이 기계(127.0.0.1)의 보드 화면이 보낸 요청만 받는다."""
     extra = None
 
     def end_headers(self):
@@ -8905,7 +8959,9 @@ class 보드서버(작업파일서버):
                 self.send_error(404, "Not Found", "검토할 카드 이름이 이상하다")
                 return
             제목, 상태 = _카드_상태_제목(item, 카드)
-            self._그리기(render_review(item, 카드, 제목, 상태, 검토_자료(item["path"], 카드)))
+            머리 = _카드_머리(item, 카드)
+            self._그리기(render_review(item, 카드, 제목, 상태, 검토_자료(item["path"], 카드),
+                                       돈기계=머리.get("돈기계", ""), 요청결과=_머리말_json(머리.get("요청결과"), dict) or None))
             return
         if sub == "improve":
             self._그리기(improve_page(item, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query), items))

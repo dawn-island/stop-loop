@@ -913,7 +913,9 @@ class _Resident:
             del self.seen[key]
 
     def requests(self, name, path):
-        """원격에서 받은 `docs/backlog/_요청/*.json`(보드가 올린 답·이어받기·보류로 두기)를 이 기기가 돌던 카드에 대해서만 처리한다.
+        """원격에서 받은 `docs/backlog/_요청/*.json`(보드가 올린 답·이어받기·보류로 두기·고칠 점)를 이 기기가 돌던 카드에 대해서만 처리한다.
+        답·이어받기·보류로 두기는 보류 카드만, 고칠 점은 PR 이 열린 검토 카드만 받는다 — 고칠 점은 `runner.start_fix` 로 07 입력을 두고
+        07 부터 이어받게 한다. PR 상태를 못 읽으면 아무것도 쓰지 않고 다음 바퀴에 다시 본다.
         처리했는가는 카드 머리말 `요청결과` 의 번호로 가른다. 띄우기 전에 그 값을 쓰고 못 쓰면 띄우지 않는다. 동시 상한이 찼거나
         그 카드가 이미 돌고 있으면 아무것도 쓰지 않고 다음 바퀴로 미룬다."""
         folder = os.path.join(path, "docs", "backlog", "_요청")
@@ -926,9 +928,11 @@ class _Resident:
                 with open(os.path.join(folder, fname), encoding="utf-8") as f:
                     req = json.load(f)
                 card_file, kind, number = req["카드"], req["종류"], req["번호"]
-                if not (isinstance(card_file, str) and re.fullmatch(r"[^/\\\0]+\.md", card_file) and kind in ("답", "이어받기", "보류로 두기")
+                if not (isinstance(card_file, str) and re.fullmatch(r"[^/\\\0]+\.md", card_file) and kind in ("답", "이어받기", "보류로 두기", "고칠 점")
                         and isinstance(number, str) and number):
                     raise ValueError("모양이 맞지 않음")
+                if kind == "고칠 점" and not (isinstance(req.get("고칠 점"), str) and req["고칠 점"].strip()):
+                    raise ValueError("고칠 점 글이 없음")
             except (OSError, ValueError, KeyError, TypeError) as e:
                 self.skipped[name] = "요청 파일을 읽지 못함: %s (%s)" % (fname, e)
                 continue
@@ -952,7 +956,10 @@ class _Resident:
                 row = {"번호": number, "종류": kind, "결과": 결과, "까닭": 까닭, "때": dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}
                 return _set_head(card_path, 요청결과=json.dumps(row, ensure_ascii=False), **more)
             why = None
-            if head.get("상태") != "보류":
+            if kind == "고칠 점":
+                if head.get("상태") != "검토":
+                    why = "카드가 검토가 아님(지금 %s)" % (head.get("상태") or "모름")
+            elif head.get("상태") != "보류":
                 why = "카드가 보류가 아님(지금 %s)" % (head.get("상태") or "모름")
             elif kind == "이어받기" and head.get("멈춘종류") != "일시적 실패":
                 why = "멈춘종류가 일시적 실패가 아님(%s)" % (head.get("멈춘종류") or "없음")
@@ -973,6 +980,22 @@ class _Resident:
                     append_human_answers(wd, number, req.get("답") or [])
                 except (OSError, KeyError, TypeError) as e:
                     result("못 받음", "답을 쓰지 못함: %s" % e)
+                    continue
+            if kind == "고칠 점":
+                stem = os.path.splitext(card_file)[0]
+                try:
+                    pr, err = latest_pr(path, stem, _project_env(path))
+                except OSError as e:
+                    pr, err = None, "PR 상태를 읽지 못함: %s" % e
+                if err:
+                    self.skipped[name] = "%s: %s" % (card_file, err)      # 쓰지 않는다 — 다음 바퀴에 다시 본다
+                    continue
+                if pr is None or pr.get("state") != "OPEN":
+                    result("못 받음", "열린 PR 이 없다" if pr is None else "PR 이 이미 병합되었거나 닫혔다")
+                    continue
+                wd, fix_why = runner.start_fix(path, stem, number, req["고칠 점"])
+                if not wd:
+                    result("못 받음", fix_why)
                     continue
             if not check_account(path, card_path):
                 self.dead.add(name)

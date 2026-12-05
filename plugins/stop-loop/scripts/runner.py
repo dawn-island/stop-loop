@@ -558,7 +558,7 @@ def machine_checks(project, models_cfg):
             if changed is not None and not _paths_match(changed, pats):
                 print("       %s: %s" % (SKIP_NOT_IN_PATHS, c["cmd"]), flush=True)
                 continue
-        bad = _run_check(project, c, env)
+        bad = _run_check(project, c, env, models_cfg.get("_full"))
         if bad:
             failed.append(bad)
     return (not failed), failed
@@ -569,15 +569,17 @@ def _check_env(models_cfg):
     return dict(os.environ, STOP_LOOP_CARD=models_cfg["_card"]) if models_cfg.get("_card") else None
 
 
-def _run_check(project, c, env):
-    """검사 한 개를 돈다. 통과하면 None, 실패하면 `{"cmd","rc","tail"}`."""
+def _run_check(project, c, env, full=False):
+    """검사 한 개를 돈다. 통과하면 None, 실패하면 `{"cmd","rc","tail"}`.
+    `full` 이면 전체 출력 `out` 을 더한다 — 07 게이트만 묻는다(출력 파일에 남긴다). 다른 쪽의 모양은 그대로다."""
     cwd = os.path.join(project, c.get("cwd", "")) if c.get("cwd") else project
     r = subprocess.run(c["cmd"], shell=True, cwd=cwd, env=env,
                        capture_output=True, text=True)
     if r.returncode == 0:
         return None
-    tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()[-6:]
-    return {"cmd": c["cmd"], "rc": r.returncode, "tail": "\n".join(tail)}
+    out = ((r.stdout or "") + (r.stderr or "")).strip()
+    bad = {"cmd": c["cmd"], "rc": r.returncode, "tail": "\n".join(out.splitlines()[-6:])}
+    return dict(bad, out=out) if full else bad
 
 
 def split_flaky(project, models_cfg, failed):
@@ -765,6 +767,7 @@ def has_07_pass_record(project, issue_id):
     ponytail: 작업자가 그 줄까지 흉내 내면 속는다 — 막으려면 러너만 아는 값을 둔다. git 의 트레일러 해석은 마지막 문단만 읽어 사람 판정 커밋
     (뒤에 Co-Authored-By 문단이 붙는다)을 놓치므로 메시지 줄을 직접 읽는다.
     메시지 단위로 판단한다 — 이력을 못 읽으면 거짓이다(07 을 다시 돌리는 쪽이 안전).
+    새것부터 읽다가 같은 카드의 고칠 점 시작 커밋(`Loop-Stage: fix-start`, `start_fix`)을 먼저 만나면 기록이 없는 것이다.
     """
     r = subprocess.run(["git", "log", "--format=%B%x01"], cwd=project,
                        capture_output=True, text=True)
@@ -774,6 +777,8 @@ def has_07_pass_record(project, issue_id):
         lines = [l.strip() for l in msg.splitlines()]
         if "Loop-Issue: %s" % issue_id not in lines:
             continue
+        if "Loop-Stage: fix-start" in lines:
+            return False                 # 사람이 고칠 점을 보냈다 — 그 앞의 통과는 고치기 전 판의 것이다
         if "Loop-Stage: 07-human" in lines:
             return True
         if "Loop-Stage: 07" in lines and "Loop-Gate: tdd-passed" in lines:
@@ -1026,6 +1031,16 @@ HUMAN_ANSWER_NOTE = ("\n\n[사람 답] 07-answers.md 「## 사람의 답」의 �
 def human_answer_note(wd):
     """07 위임문에 붙일 `[사람 답]` 지시 줄. 「## 사람의 답」에 항목이 없으면 빈 글."""
     return HUMAN_ANSWER_NOTE if _section_items(wd, "07-answers.md", "사람의 답", "\0") else ""
+
+
+FIX_NOTE = ("\n\n[고칠 점] 07-fix.md 「## 고칠 점」의 항목은 사람이 PR 검토 화면에서 보낸 고칠 점이다. "
+            "번호가 가장 나중인 항목이 이번에 고칠 것이다. 실패하는 시험을 먼저 커밋하고 고친다 — "
+            "앞 판의 07-changes.md 는 07-changes.md.r<n> 으로 옮겨져 있다.")
+
+
+def fix_note(wd):
+    """07 위임문에 붙일 `[고칠 점]` 지시 줄. `07-fix.md` 「## 고칠 점」에 항목이 없으면 빈 글."""
+    return FIX_NOTE if _section_items(wd, "07-fix.md", "고칠 점", "\0") else ""
 
 
 def human_items(wd):
@@ -1850,6 +1865,77 @@ def pick_run_dir(project, issue_id):
     chosen = max(with_state, key=lambda d: os.path.basename(d))
     discarded = [d for d in candidates if d != chosen]
     return chosen, discarded
+
+
+def start_fix(root, issue_id, number, text):
+    """사람이 PR 검토 화면에서 보낸 고칠 점을 받아 그 카드를 07 부터 다시 돌 자리를 만든다 — `(실행 폴더 또는 None, 까닭)`.
+
+    작업 폴더 `<root>.<카드>` 가 없으면 남은 가지 `loop/<카드>` 로 다시 연다(새 가지를 만들지 않는다). 실행 폴더가 없으면
+    가장 최근 소각 커밋의 바로 앞 커밋에서 그 소각이 지운 실행 폴더를 되살린다. `07-fix.md` 「## 고칠 점」에 항목을 더하고,
+    `07-changes.md` 를 `.r<n>` 으로 옮기고, 08~11 산출물을 지우고, `state.json` 의 `tddBase` 를 뺀 뒤 고칠 점 시작 커밋
+    (`Loop-Stage: fix-start`)을 남긴다. 같은 번호가 이미 있으면 아무것도 바꾸지 않는다. 예외를 내지 않는다.
+    """
+    path = "%s.%s" % (root.rstrip("/"), issue_id)
+    branch = "loop/%s" % issue_id
+
+    def git(cwd, *args):
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError((r.stderr.strip().splitlines() or r.stdout.strip().splitlines() or [""])[-1])
+        return r.stdout
+    try:
+        if not os.path.isdir(path):
+            if subprocess.run(["git", "rev-parse", "-q", "--verify", "refs/heads/" + branch], cwd=root,
+                              capture_output=True).returncode:
+                return None, "가지 %s 가 없다" % branch
+            git(root, "worktree", "prune")
+            git(root, "worktree", "add", path, branch)
+        wd, _ = pick_run_dir(path, issue_id)
+        if not wd:
+            log = git(path, "log", "--format=%H%x00%B%x01").split("\x01")
+            burn = next((h.strip() for h, _, m in (x.partition("\x00") for x in log)
+                         if "Loop-Issue: %s" % issue_id in m.splitlines() and "Loop-Stage: burn" in m.splitlines()), None)
+            if not burn:
+                return None, "이어받을 실행 폴더가 없다"
+            gone = git(path, "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=D",
+                       burn + "^", burn, "--", ".workflow").splitlines()
+            dirs = sorted({"/".join(p.split("/")[:2]) for p in gone if p.count("/") >= 2
+                           and p.split("/")[1].startswith(issue_id + "-")})
+            if not dirs:
+                return None, "이어받을 실행 폴더가 없다"
+            git(path, "checkout", burn + "^", "--", *dirs)
+            wd, _ = pick_run_dir(path, issue_id)
+            if not wd:
+                return None, "이어받을 실행 폴더가 없다"
+        tag = "[고칠 점 %s]" % number
+        if any(i.startswith(tag) for i in _section_items(wd, "07-fix.md", "고칠 점", "\0")):
+            return wd, ""
+        fix = os.path.join(wd, "07-fix.md")
+        if not os.path.exists(fix):
+            with open(fix, "w", encoding="utf-8") as fh:
+                fh.write("# 고칠 점\n\n## 고칠 점\n\n")
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").strip().split("\n")
+        with open(fix, "a", encoding="utf-8") as fh:
+            fh.write("- %s %s\n" % (tag, lines[0].strip()) + "".join("  %s\n" % l.rstrip() if l.strip() else "\n" for l in lines[1:]))
+        old = os.path.join(wd, "07-changes.md")
+        if os.path.exists(old):
+            n = 1 + max([int(m.group(1)) for m in (re.fullmatch(r"07-changes\.md\.r(\d+)", f) for f in os.listdir(wd)) if m] or [0])
+            os.replace(old, "%s.r%d" % (old, n))
+        for f in os.listdir(wd):
+            if f.startswith(("08-", "09-", "10-", "11-")):
+                os.remove(os.path.join(wd, f))
+        statef = os.path.join(wd, "state.json")
+        with open(statef, encoding="utf-8") as fh:
+            st = json.load(fh)
+        if isinstance(st, dict) and st.pop("tddBase", None) is not None:
+            with open(statef, "w", encoding="utf-8") as fh:
+                json.dump(st, fh, ensure_ascii=False, indent=1)
+        git(path, "add", "-A", "--", os.path.relpath(wd, path))
+        git(path, "commit", "-q", "-m", "고칠 점: 07 부터 다시 — 요청 %s\n\nLoop-Issue: %s\nLoop-Stage: fix-start\nLoop-Fix: %s"
+            % (number, issue_id, number))
+        return wd, ""
+    except (RuntimeError, OSError, ValueError) as e:
+        return None, "작업 폴더를 다시 열지 못했다 — %s" % e
 
 
 TEMPLATES = os.path.join(HQ, "workflows", "stop-loop", "templates")
@@ -3437,6 +3523,7 @@ def upload_markers(project, base_sha, ref="HEAD"):
 
 
 PR_DRAFT_PREFIX = "PR 을 초안으로 열었다"
+PR_EXISTING_PREFIX = "이미 열린 PR 에 올렸다"   # 고칠 점 실행 — 같은 가지의 PR 이 열려 있어 `pr create` 가 거절했다. 초안이 아니므로 준비됨·병합은 없다
 
 
 ACCOUNT_FAIL = "GitHub 계정 확인 실패"
@@ -3617,7 +3704,10 @@ def handoff(project, issue_id, body_path, mode="pr"):
     pr = gh(project, "pr", "create", "--draft", "--base", base, "--head", branch,
             "--title", "[loop] %s" % issue_id, "--body-file", body_path)
     if pr.returncode:
-        out.append("PR 을 열지 못했다 — %s" % tail(pr))
+        if "already exists" in pr.stderr + pr.stdout:      # 같은 가지에 열린 PR 이 있다 — 올린 커밋은 그 PR 에 실렸다
+            out.append("%s — %s" % (PR_EXISTING_PREFIX, tail(pr)))
+        else:
+            out.append("PR 을 열지 못했다 — %s" % tail(pr))
         return out
     out.append("%s (base %s) — %s" % (PR_DRAFT_PREFIX, base, pr.stdout.strip()))
     out.append("회고·소각 뒤 준비됨으로 바꾼다")
@@ -4696,6 +4786,11 @@ def main(argv):
                            input="%s: 이어받음 — 앞 실행의 산출물을 그대로 쓴다\n\n"
                                  "Loop-Issue: %s\nLoop-Stage: %s\nLoop-Resumed: true\n"
                                  % (STAGE_LABEL.get(num, num), issue_id, num))
+            # stage_handoff 의 HANDOFF 와 짝 — 10 을 건너뛰어도 정상 실행처럼 검토로
+            # 옮긴다. 안 그러면 PICK 이 쓴 「진행」이 끝까지 남는다
+            # (ISSUE-runner-resume-after-handoff-state-2026-12-05). 마른 실행은 queued 라 쏘지 않는다.
+            if num == "10" and state["state"] == "running":
+                fire(state, "HANDOFF", {"dod_pass": True}, events)
             continue
 
         # 반려로 멈춘 스테이지를 이어받으면 검증자보다 수정부터 부른다 —
@@ -4723,6 +4818,7 @@ def main(argv):
                                models=models)
         if num == "07":
             prompt += human_answer_note(wd)     # 사람이 보드에서 고른 답이 있으면 「구현할 답」이라는 뜻을 위임문이 말한다
+            prompt += fix_note(wd)              # 사람이 PR 검토 화면에서 보낸 고칠 점이 있으면 그것을 고치라고 말한다
 
         if a.dry_run:
             print("  %-4s %-14s %-22s %-8s → %s"
@@ -5049,13 +5145,22 @@ def main(argv):
                              if "_testPaths" in models else {})
                     probs = tdd_evidence(project, wd, state.get("tddBase"), **hints)
                     t0 = time.monotonic()
-                    ok, failed = machine_checks(project, dict(models, _base=state.get("tddBase")))
+                    ok, failed = machine_checks(project, dict(models, _base=state.get("tddBase"), _full=True))
                     if not ok:
                         flaky, failed = split_flaky(project, dict(models, _base=state.get("tddBase")), failed)
                         note_flaky(state, events, "07", flaky)
                         ok = not failed
                     gate_secs = int(time.monotonic() - t0)
+                    full = None                # 실패한 검사의 전체 출력 파일 — 위임문에 경로를 싣는다
                     if not ok:
+                        full = os.path.abspath(os.path.join(wd, "07-기계검사.r%d.log" % attempt))
+                        try:
+                            with open(full, "w", encoding="utf-8") as f:
+                                f.write(redact_secrets("\n\n".join(
+                                    "$ %s (rc=%d)\n%s" % (x["cmd"], x["rc"], x.get("out", x["tail"]))
+                                    for x in failed)) + "\n")   # 실행 폴더는 커밋에 실린다
+                        except OSError:
+                            full = "파일을 쓰지 못했다"
                         for x in failed:
                             probs.append((MACHINE_FAIL_FMT + "\n         %s")
                                          % (x["cmd"], x["rc"],
@@ -5076,8 +5181,9 @@ def main(argv):
                         if stoploop.on_gate_fail(state["counters"], "07") == "break":
                             state["stages"][num] = {"status": "failed",
                                                     "reason": "TDD 증거 없음"}
-                            state["breaker"] = {"kind": "dod-miss", "stage": num,
-                                                "detail": "TDD 증거 없음"}
+                            state["breaker"] = dict({"kind": "dod-miss", "stage": num,
+                                                     "detail": "TDD 증거 없음"},
+                                                    **({"stopKind": kind} if kind == "기계 검사 실패" else {}))
                             fire(state, "BREAK", {}, events)
                             save_state(statef, state)
                             print("\n중단 — 07 테스트 주도 게이트. 사람이 볼 차례다.")
@@ -5087,7 +5193,8 @@ def main(argv):
                         # 다시 걸린다(이슈 「배경」 1·2).
                         prompt += ("\n\n[07 게이트 실패] 앞 시도가 다음 이유로 "
                                   "막혔다 — 이것을 고친다:\n"
-                                  + "\n".join("- " + p for p in probs))
+                                  + "\n".join("- " + p for p in probs)
+                                  + ("\n전체 출력: " + full if full else ""))
                         os.rename(outp, outp + ".r%d" % attempt)
                         continue
                     print("       ✓ 테스트 주도 게이트 통과")
