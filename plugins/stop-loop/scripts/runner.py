@@ -2157,6 +2157,311 @@ def scope_candidates(project, wd):
     return candidates, None
 
 
+# ── 01 인용 확인 (ISSUE-gate-01-citations-2026-12-05) ──────────────────
+# 01 이 끝나면 02 를 띄우기 전에 `01-scope.json`·`01-scope.md` 의 인용을 작업 트리에
+# 대어 본다. 대상은 `(출처, 원문, 경로, 줄 범위 [(시작, 끝)], 식별자 [str])` 이다.
+# 확정할 수 없는 것(경로 모양이 아닌 인용·한글만인 토막·줄여 적은 이름)은 건너뛴다 —
+# 맞는 인용을 걸면 01 이 헛돌다 멈추므로 오탐보다 놓침을 고른다.
+
+_CITE_HEAD = re.compile(r'^(?P<path>[^\s:]+)(?::(?P<lines>\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*))?'
+                        r'(?P<rest>.*)$', re.S)
+_PATH_EXT = re.compile(r'\.[A-Za-z][A-Za-z0-9]*$')
+_WORD_RUN = re.compile(r'\w+')
+_CMD_REF = re.compile(r'명령\s*(\d+)')
+HIGH_EVIDENCE = ("실제 코드를 부르는 명령을 돌렸다", "돌아가는 앱에서 재현했다")
+
+
+def _cite_ident(chunk):
+    """식별자 모양 — 유니코드 식별자 전체이면서 ASCII 글자·숫자·`_` 를 하나 이상 품는다."""
+    return chunk.isidentifier() and any(c.isascii() for c in chunk)
+
+
+def _path_like(path):
+    if not path or path.endswith("/") or path[0] in "/~" or any(c in path for c in "{}*`"):
+        return False
+    return "/" in path or bool(_PATH_EXT.search(path.rsplit("/", 1)[-1]))
+
+
+def _parse_lines(spec):
+    out = []
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        a, _, b = part.partition("-")
+        out.append((int(a), int(b) if b else int(a)))
+    return out
+
+
+def _backticked_idents(text):
+    found = []
+    for chunk in _BACKTICKED.findall(text):
+        chunk = chunk.strip()
+        if chunk.endswith("()"):
+            chunk = chunk[:-2]
+        if _cite_ident(chunk):
+            found.append(chunk)
+    return found
+
+
+def _bare_ident(rest):
+    """줄 번호 바로 뒤 첫 유니코드 단어 덩어리 전체 — 식별자 모양이고 줄임표가 붙지 않았을 때만."""
+    m = _WORD_RUN.match(rest.lstrip())
+    if not m:
+        return []
+    after = rest.lstrip()[m.end():]
+    if after.startswith("…") or after.startswith("..."):
+        return []
+    return [m.group(0)] if _cite_ident(m.group(0)) else []
+
+
+def _split_cite(text):
+    """`path[:줄] 나머지` → (경로, 줄 범위, 나머지). 경로 모양이 아니면 None."""
+    m = _CITE_HEAD.match(text.strip())
+    if not m:
+        return None
+    path = m.group("path").rstrip(",;")
+    if not _path_like(path):
+        return None
+    return path, _parse_lines(m.group("lines")), m.group("rest")
+
+
+def citation_targets(manifest):
+    """`01-scope.json` 의 `files`·`citations` 를 확인할 대상으로 푼다(FN-01). 예외를 올리지 않는다."""
+    targets = []
+    if not isinstance(manifest, dict):
+        return targets
+    files = manifest.get("files")
+    for i, f in enumerate(files if isinstance(files, list) else []):
+        if isinstance(f, str) and _path_like(f.strip()):
+            targets.append(("01-scope.json files[%d]" % i, f, f.strip(), [], []))
+    cites = manifest.get("citations")
+    for i, c in enumerate(cites if isinstance(cites, list) else []):
+        src = "01-scope.json citations[%d]" % i
+        if isinstance(c, str):
+            got = _split_cite(c)
+            if not got:
+                continue
+            path, lines, rest = got
+            idents = _backticked_idents(rest) or (_bare_ident(rest) if lines else [])
+            targets.append((src, c, path, lines, idents))
+        elif isinstance(c, dict):
+            where = c.get("path") if isinstance(c.get("path"), str) else c.get("where")
+            what = c.get("what") if isinstance(c.get("what"), str) else ""
+            got = _split_cite(where) if isinstance(where, str) else None
+            if not got:
+                continue
+            path, lines, _ = got
+            idents = _backticked_idents(what) or ([what.strip()] if _cite_ident(what.strip()) else [])
+            targets.append((src, json.dumps(c, ensure_ascii=False), path, lines, idents))
+    return targets
+
+
+def _md_section(text, head):
+    """`## <head>` 로 시작하는 절의 줄들. 없으면 빈 목록."""
+    out, inside = [], False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            inside = line[3:].strip().startswith(head)
+            continue
+        if inside:
+            out.append(line)
+    return out
+
+
+def _table_rows(lines):
+    """표의 몸 행 — 머리 행과 구분 행은 뺀다. 칸은 앞뒤 공백을 뗀다."""
+    rows, header_seen = [], False
+    for line in lines:
+        s = line.strip()
+        if not s.startswith("|"):
+            header_seen = False
+            continue
+        cells = [c.strip() for c in re.split(r'(?<!\\)\|', s.strip("|"))]
+        if all(re.fullmatch(r':?-*:?', c) for c in cells):
+            continue
+        if not header_seen:
+            header_seen = True
+            continue
+        rows.append(cells)
+    return rows
+
+
+def md_citation_targets(text):
+    """`01-scope.md` 「인용」 표를 대상으로 푼다(FN-02). 절이 없으면 빈 목록."""
+    targets = []
+    for cells in _table_rows(_md_section(text, "인용")):
+        if len(cells) < 2:
+            continue
+        cite, where = cells[0], cells[1]
+        if cite.startswith("{") or where.startswith("{") or cite == "없음":
+            continue
+        got = _split_cite(where)
+        if not got:
+            continue
+        path, lines, _ = got
+        targets.append(("01-scope.md 인용", "%s | %s" % (cite, where), path, lines,
+                        _backticked_idents(cite)))
+    return targets
+
+
+def _git_tracked(project):
+    try:
+        res = subprocess.run(["git", "ls-files", "-z"], cwd=project, capture_output=True,
+                             text=True, encoding="utf-8", errors="replace")
+    except OSError as e:
+        return None, str(e)
+    if res.returncode != 0:
+        tail = (res.stderr or "").strip().splitlines()
+        return None, tail[-1] if tail else "git ls-files 실패"
+    return set(p for p in res.stdout.split("\0") if p), None
+
+
+def _has_word(line, ident):
+    return re.search(r'(?<![^\W_])%s(?![^\W_])' % re.escape(ident), line) is not None
+
+
+_DECL_HEAD = (r'^\s*(?:(?:export|default|public|private|protected|internal|static|final|async|pub|'
+              r'override|open|abstract|suspend|data|sealed)\s+)*'
+              r'(?:def|class|function|func|fn|struct|enum|interface|protocol|trait|impl|extension|object)\s+'
+              r'(?:\([^)]*\)\s*)?')
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip())
+
+
+def _encloses(body, n, idents):
+    """`n`(1부터)줄을 감싸는 정의(def·class·function·func·fn 등)의 이름이 식별자 중 하나인가.
+    들여쓰기로 바깥을 거슬러 오른다 — 줄을 감싸지 않는 같은 이름의 정의는 세지 않는다."""
+    if not (1 <= n <= len(body)) or not body[n - 1].strip():
+        return False
+    limit = _indent(body[n - 1])
+    decls = [re.compile(_DECL_HEAD + re.escape(x) + r'(?!\w)') for x in idents]
+    decls += [re.compile(r'^\s*' + re.escape(x) + r'\s*\(\)\s*\{') for x in idents]    # 셸 함수
+    for m in range(n - 2, -1, -1):
+        line = body[m]
+        if not line.strip() or line.lstrip()[0] in "})]":
+            continue
+        if _indent(line) < limit:
+            if any(d.match(line) for d in decls):
+                return True
+            limit = _indent(line)
+            if limit == 0:
+                break
+    return False
+
+
+def check_targets(project, targets):
+    """대상을 작업 트리에 대어 문제 문장 목록을 돌려준다(FN-03). 예외를 올리지 않는다."""
+    if not targets:
+        return []
+    tracked, err = _git_tracked(project)
+    if tracked is None:
+        print("       · 인용 확인 건너뜀 — %s" % err)
+        return []
+    cache, problems = {}, []
+    for src, raw, path, lines, idents in targets:
+        full = os.path.join(project, path)
+        why = None
+        if os.path.isdir(full):
+            continue
+        if not os.path.isfile(full):
+            if not (lines or idents):
+                continue                     # 줄도 식별자도 없다 — 이번 일로 새로 만들 파일
+            why = "없는 경로"
+        elif os.path.normpath(path) not in tracked:
+            why = "추적 안 됨"
+        elif lines and idents:
+            if path not in cache:
+                with open(full, encoding="utf-8", errors="replace") as f:
+                    cache[path] = f.read().splitlines()
+            body = cache[path]
+            spec = ", ".join("%d" % a if a == b else "%d-%d" % (a, b) for a, b in lines)
+            wins = [(max(1, a - 2), min(len(body), b + 2)) for a, b in lines if a - 2 <= len(body)]
+            if not wins:
+                why = "줄 %s 이 파일(%d줄) 밖이다" % (spec, len(body))
+            elif not any(_has_word(body[n - 1], ident) for a, b in wins
+                         for n in range(a, b + 1) for ident in idents) \
+                    and not any(_encloses(body, n, idents) for a, b in lines
+                                for n in range(a, b + 1)):
+                why = "줄 %s±2 에 %s 가 없다" % (spec, "·".join("`%s`" % x for x in idents))
+        if why:
+            problems.append("%s `%s`: %s" % (src, raw, why))
+    return problems
+
+
+def evidence_problems(text):
+    """「영향 영역 판정」 표의 확신 단계가 명령 이상이고 `명령 N` 을 가리키는데 본문에
+    그 명령 줄과 `$ ` 명령·출력이 든 코드 블록이 없으면 문제 문장(FN-04)."""
+    lines = text.splitlines()
+    problems = []
+    for cells in _table_rows(_md_section(text, "영향 영역 판정")):
+        level = cells[-1].strip("*` ")
+        if not level.startswith(HIGH_EVIDENCE):
+            continue
+        for n in _CMD_REF.findall(level):
+            if not _command_shown(lines, n):
+                problems.append("01-scope.md 영향 영역 `%s`: 명령 %s 의 명령·출력이 없다"
+                                % (cells[0], n))
+    return problems
+
+
+def _command_shown(lines, n):
+    head = re.compile(r'명령\s*%s(?!\d)' % n)
+    start = None
+    for i, line in enumerate(lines):
+        if not line.lstrip().startswith("|") and head.match(line.lstrip("#*-> \t")):
+            start = i + 1
+            break
+    if start is None:
+        return False
+    fence, cmd, out = False, False, False
+    for line in lines[start:]:
+        bare = line.lstrip("#*-> \t")
+        if not fence and (line.startswith("## ") or (_CMD_REF.match(bare) and not line.lstrip().startswith("|"))):
+            break
+        if line.strip().startswith("```"):
+            fence = not fence
+            continue
+        if fence:
+            if line.startswith("$ "):
+                cmd = True
+            elif line.strip():
+                out = True
+    return cmd and out
+
+
+def cite_carry_extra(num, problems):
+    """01 인용이 두 번째에도 걸렸으면 02 위임문에 붙이는 글 — 02 검증자가 판단한다."""
+    if num != "02" or not problems:
+        return ""
+    return ("\n[01 인용 미해결] 러너가 01 인용을 두 번 확인했으나 아래가 저장소와 맞지 않았다. "
+            "보류하지 않고 진행한다 — 이 인용들이 판정 근거를 흔드는지 02 에서 판단한다:\n%s\n"
+            % "\n".join("- " + p for p in problems))
+
+
+def citation_problems(project, wd):
+    """실행 디렉터리의 `01-scope.json`·`01-scope.md` 인용 문제를 한 목록으로(FN-05).
+    읽을 수 없거나 모양이 다르면 그 몫은 빈 목록 — 검사할 것이 없으면 통과다(03 Q1)."""
+    targets = []
+    try:
+        with open(os.path.join(wd, "01-scope.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+        if isinstance(manifest, dict) and isinstance(manifest.get("files"), list):
+            targets += citation_targets(manifest)
+    except (OSError, ValueError):
+        pass
+    text = ""
+    try:
+        with open(os.path.join(wd, "01-scope.md"), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        pass
+    targets += md_citation_targets(text)
+    return check_targets(project, targets) + evidence_problems(text)
+
+
 def write_candidates_file(wd, candidates, error):
     """후보 목록을 실행 디렉터리에 쓴다. 돌려주는 값은 파일 첫 줄이다(터미널에도 찍는다)."""
     path = os.path.join(wd, CANDIDATES_FILE)
@@ -2641,6 +2946,28 @@ def guard_settings():
         {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}]}})
 
 
+def session_settings(config_dir):
+    """단계 세션의 `--settings` JSON 문자열. 가드 훅에 설정 폴더 `settings.json` 의
+    `language`·`includeGitInstructions` 만 더한다 — `--setting-sources project` 로 사용자
+    설정이 통째로 빠지므로, 산출물 언어를 지금처럼 두려고 이 두 값만 옮긴다(03 답변 Q3·Q4).
+    읽지 못하거나 옮길 것이 없으면 `guard_settings()` 그대로다. 예외를 내지 않는다."""
+    base = guard_settings()
+    try:
+        with open(os.path.join(os.path.expanduser(config_dir), "settings.json"),
+                  encoding="utf-8") as fh:
+            user = json.load(fh)
+    except (OSError, ValueError):
+        return base
+    if not isinstance(user, dict):
+        return base
+    extra = {k: user[k] for k in ("language", "includeGitInstructions") if k in user}
+    if not extra:
+        return base
+    merged = json.loads(base)
+    merged.update(extra)
+    return json.dumps(merged)
+
+
 def _guard_strip_wrappers(tokens):
     """`sudo`·`env FOO=1`·`이름=값` 대입처럼 실제 명령 앞에 붙는 말을 걷어낸다."""
     i = 0
@@ -2890,7 +3217,20 @@ def call(agent, prompt, cwd, config_dir, num=None, models=None):
     if _events_path:
         env["STOP_LOOP_EVENTS"] = _events_path
     cmd = [CLAUDE, "-p", "--output-format", "stream-json", "--verbose",
-           "--dangerously-skip-permissions", "--settings", guard_settings()]
+           "--dangerously-skip-permissions", "--settings", session_settings(config_dir),
+           # 사람의 대화용 설정(전역 CLAUDE.md·user 플러그인·사용자 훅·계정 연결 MCP)을 싣지 않는다
+           "--setting-sources", "project", "--strict-mcp-config"]
+    mcp = os.path.join(os.path.abspath(cwd), ".mcp.json")
+    if os.path.isfile(mcp):
+        # 깨진 파일을 넘기면 세션이 시작하지 않는다(지금까지는 조용히 버려졌다) — 읽어 보고 깨졌으면 뺀다
+        try:
+            with open(mcp, encoding="utf-8") as fh:
+                json.load(fh)
+        except (OSError, ValueError) as e:
+            print("       ! %s 를 JSON 으로 읽지 못해 싣지 않는다 — %s" % (mcp, e), flush=True)
+        else:
+            # 값을 여럿 받는 옵션이라 위임문이 바로 뒤에 오면 삼킨다 — `--effort` 앞에 둔다
+            cmd += ["--mcp-config", mcp]
     models = models or {}
     model = models.get(num) or models.get(agent)   # 스테이지가 에이전트를 이긴다
     if model:
@@ -4732,6 +5072,7 @@ def main(argv):
     prebuilt = {}      # 뒤 단계 번호 → 그 산출물을 이번 실행의 묶인 세션이 써 둔 앞 단계 (다음 한 시도는 세션 없이 소비)
     redo = set()       # 02 반려 되돌림 뒤 이어받기 판단에서 빼는 단계
     tried = {}         # 단계 → 이번 실행에서 쓴 마지막 시도 번호 (다시 들어오면 이어 센다)
+    cite_carry = []    # 01 인용이 두 번째에도 걸렸을 때 그 목록 — 02 위임문에 붙인다(멈추지 않는다)
     asked = set()      # 이번 실행에서 PM(07a)에게 이미 물은 정할 것 원문 — 같은 것은 두 번 묻지 않는다
     human_left = False  # 이번 실행의 07a 답에 사람 결정 라벨이 있었는가 — 그 뒤 07 이 새 정할 것을 또 적으면 멈춘다
     mockup_cache = []  # 06 직전 캡처 결과 — 묶음 실행에서 02 시점과 06 시점이 같은 그림을 쓴다
@@ -4814,7 +5155,8 @@ def main(argv):
                           % full_suite_line("07 게이트", g["commit"], g["secs"]))
         prompt = delegate_text(num, name, outp, issue, wd,
                                extra=gate_extra + scope_recheck_extra(num, a.resume, outp)
-                               + (mockup_extra() if num == "06" else ""),
+                               + (mockup_extra() if num == "06" else "")
+                               + cite_carry_extra(num, cite_carry),
                                models=models)
         if num == "07":
             prompt += human_answer_note(wd)     # 사람이 보드에서 고른 답이 있으면 「구현할 답」이라는 뜻을 위임문이 말한다
@@ -4929,12 +5271,13 @@ def main(argv):
 
         cards_before = list_cards(os.path.dirname(issue)) if num == "11" else None
         config_before = read_config(project) if num == "11" else None
-        mprompt = None                         # 묶인 세션의 글 — 첫 시도에만 쓴다
+        mprompt = None                         # 묶인 세션의 글 — 첫 시도에만 쓴다(01 인용 되돌림은 다시 만든다)
+        follow = None                          # 묶인 뒤 단계의 위임문
         if merged and num in MERGED:
             f = [x for x in order if x[0] == MERGED[num]][0]
-            mprompt = merged_delegate(prompt, delegate_text(
-                f[0], f[1], os.path.join(wd, f[3]), issue, wd,
-                extra=mockup_extra() if f[0] == "06" else "", models=models), f[0])
+            follow = delegate_text(f[0], f[1], os.path.join(wd, f[3]), issue, wd,
+                                   extra=mockup_extra() if f[0] == "06" else "", models=models)
+            mprompt = merged_delegate(prompt, follow, f[0])
         base = tried.get(num, 0)
         for attempt in range(base + 1, base + 7):  # 상한은 엔진이 쥔다. 이건 안전망
             tried[num] = attempt
@@ -5096,6 +5439,39 @@ def main(argv):
                            % ", ".join(gaps))
                 os.rename(outp, outp + ".r%d" % attempt)
                 continue
+
+            # 01 인용 확인 — 02 를 띄우기 전에 경로·줄·식별자가 저장소에 있는지 본다
+            # (ISSUE-gate-01-citations-2026-12-05). 01 의 첫 회차만 이 자리를 지난다 —
+            # 02 반려 뒤 수정 회차는 FIX_MSG 로 다른 자리에서 돈다. 계수는 틀 검사와 따로 센다.
+            cprobs = citation_problems(project, wd) if num == "01" else []
+            if cprobs:
+                print("       ! 인용이 저장소와 맞지 않는다:")
+                for p_ in cprobs:
+                    print("         %s" % p_)
+                stoploop.append_event(events, {"stage": num, "gate": "인용", "problems": cprobs})
+                record_gate_block(state, num, "인용 검사", cprobs[0])
+                if stoploop.on_gate_fail(state["counters"], num + "-인용") == "break":
+                    # 두 번째에도 걸렸다 — 보류로 멈추지 않는다. 걸린 목록을 02 위임문에 붙여
+                    # 02 검증자가 판단한다(hq-2026-12-06-2). 실패 기록(위)은 그대로 남았다.
+                    cite_carry = list(cprobs)
+                    print("       · 인용이 두 번째에도 맞지 않는다 — 02 위임문에 목록을 붙이고 진행한다")
+                else:
+                    jp = os.path.join(wd, "01-scope.json")
+                    kept = [outp + ".r%d" % attempt]
+                    os.rename(outp, kept[0])
+                    if os.path.exists(jp):    # 복사 — 재시도가 매니페스트를 안 고치면 같은 문제로 다시 걸린다
+                        shutil.copyfile(jp, jp + ".r%d" % attempt)
+                        kept.append(jp + ".r%d" % attempt)
+                    prompt += ("\n\n[고칠 인용] 앞 시도의 인용이 저장소와 맞지 않는다 — 고치거나 지운다. "
+                               "앞 산출물: %s\n%s" % (", ".join(kept), "\n".join("- " + p_ for p_ in cprobs)))
+                    if follow is not None and MERGED[num] in prebuilt:
+                        # 묶인 실행 — 03 질문은 고치기 전 판정 위에 섰다. 치우고 묶음으로 다시 띄운다(03 Q3).
+                        prebuilt.pop(MERGED[num])
+                        fout = os.path.join(wd, [x[3] for x in order if x[0] == MERGED[num]][0])
+                        if os.path.exists(fout):
+                            os.rename(fout, fout + ".r%d" % attempt)
+                        mprompt = merged_delegate(prompt, follow, MERGED[num])
+                    continue
 
             if not is_gate:
                 pending = [d for d in decision_items(wd) if d not in asked] if num == "07" else []

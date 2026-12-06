@@ -25,6 +25,7 @@
 쓰지 않는 이유는 표준 라이브러리만으로 돌리기 위해서다(`bin/ledger.py` 와 같은 규율).
 """
 import collections
+import contextlib
 import copy
 import datetime as dt
 import glob
@@ -2100,6 +2101,23 @@ def _읽을_저장소(project):
 # 원격 끝이 없는 프로젝트는 로컬 해시만 넣는다. 로컬 해시를 못 읽으면 저장도 재사용도 하지 않는다. 프로세스 메모리뿐 — 만료·상한 없음(커지면 그때 건다).
 _저장소 = {}               # {열쇠: 결과}
 
+# ── 한 번의 계산 안에서만 같은 git 읽기를 나눠 쓴다 (ISSUE-board-analysis-speed-2026-12-05) ──
+# `read_signals`·`read_retro` 한 번이 도는 동안 그 실(스레드)에만 있는 기억 — 카드 이력 나눔표·소각 로그·`rev-parse --all`.
+# 계산이 끝나면(예외여도) 버리고, 실패한 읽기는 담지 않는다. 계산 밖(카드 상세·찾기)에서 부르면 지금처럼 매번 읽는다.
+_한번 = threading.local()
+
+
+@contextlib.contextmanager
+def _한번_읽기():
+    if getattr(_한번, "이력", None) is not None:      # 이미 계산 안이면 바깥 기억을 그대로 쓴다
+        yield
+        return
+    _한번.이력, _한번.소각, _한번.해시 = {}, {}, {}
+    try:
+        yield
+    finally:
+        _한번.이력 = _한번.소각 = _한번.해시 = None
+
 
 def 저장_비우기():
     _저장소.clear()
@@ -2115,12 +2133,17 @@ def _열쇠(이름, items, 인자):
         if 그림.get("끝") and os.path.isdir(_거울_경로(item["path"])):    # 거울에서 읽는 프로젝트는 원격 끝이 열쇠다 — 사본 해시를 부르지 않는다
             조각.append((item["path"], 끝, ""))
             continue
-        try:
-            r = subprocess.run(["git", "-C", item["path"], "rev-parse", "--all"], capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if r.returncode != 0 or not isinstance(r.stdout, str):
-            return None
+        기억 = getattr(_한번, "해시", None)
+        r = 기억.get(item["path"]) if 기억 is not None else None
+        if r is None:
+            try:
+                r = subprocess.run(["git", "-C", item["path"], "rev-parse", "--all"], capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if r.returncode != 0 or not isinstance(r.stdout, str):
+                return None
+            if 기억 is not None:
+                기억[item["path"]] = r
         조각.append((item["path"], 끝, hashlib.sha1(r.stdout.encode("utf-8")).hexdigest()))
     return (이름, repr(sorted(인자.items())), tuple(조각))
 
@@ -3630,6 +3653,29 @@ def _수(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
 
 
+def _이력_묶음(project):
+    """카드 이력용 `git log --all --topo-order --reverse` 를 한 번 읽어 카드 이름마다 9칸 기록을 커밋 순서대로 나눈다 — `{카드 이름: [기록]}`.
+    기록 하나는 issue·card·그 둘의 `.md` 뗀 꼴·병합 제목의 카드 이름 아래에 한 번씩 든다. git 이 실패하면 None(담지 않는다)."""
+    기억 = getattr(_한번, "이력", None)
+    if 기억 is not None and project in 기억:
+        return 기억[project]
+    r = _전체_log(project, "--topo-order", "--reverse", "--date=format:%Y-%m-%d %H:%M", "--format=" + _이력_서식)
+    if r.returncode != 0:
+        return None
+    나눔 = {}
+    for rec in r.stdout.split("\x1e")[1:]:
+        f = [x.strip() for x in rec.split(_구분)]
+        if len(f) != 9:
+            continue
+        issue, card = f[3], f[4]
+        누가 = _병합_누가(f[2])
+        for k in {issue, card, issue.removesuffix(".md"), card.removesuffix(".md"), 누가[1] if 누가 else ""} - {""}:
+            나눔.setdefault(k, []).append(f)
+    if 기억 is not None:
+        기억[project] = 나눔
+    return 나눔
+
+
 def read_card_history(project, 카드):
     """한 카드의 이력 — {"단계": {단계: {runs, ms, cost, model, 판정, 지적}}, "못찾음": [까닭], "이어받기": n,
     "커밋": [(때, 단계, 제목)], "오류": git 을 못 읽은 까닭, "상태오류": 상태 파일 오류}. 예외를 내지 않는다.
@@ -3646,15 +3692,11 @@ def read_card_history(project, 카드):
         if isinstance(v, dict):
             _더하기(out["단계"], str(st), _수(v.get("runs")), _수(v.get("ms")), _수(v.get("cost")), str(v.get("model") or ""), v)
     try:
-        r = _전체_log(project, "--topo-order", "--reverse", "--date=format:%Y-%m-%d %H:%M",
-                    "--format=" + _이력_서식)
-        if r.returncode != 0:
+        묶음 = _이력_묶음(project)
+        if 묶음 is None:
             out["오류"] = "커밋 이력을 읽지 못했다"
             return out
-        for rec in r.stdout.split("\x1e")[1:]:
-            f = [x.strip() for x in rec.split(_구분)]
-            if len(f) != 9:
-                continue
+        for f in 묶음.get(stem, ()):
             sha, 때, 제목, issue, card, num, resumed, verdict, findings = f
             누가 = _병합_누가(제목)               # 병합 커밋은 Loop 꼬리표가 없어 카드 이름으로 거르기 전에 본다
             if 누가 and 누가[1] == stem:
@@ -3722,7 +3764,10 @@ def _원격_웹(project):
 
 
 def _소각_로그(project):
-    """소각 커밋(`Loop-Stage: burn`)마다 `(sha, 카드 이름, [지운 .workflow 파일])` — git 한 번."""
+    """소각 커밋(`Loop-Stage: burn`)마다 `(sha, 카드 이름, [지운 .workflow 파일])` — git 한 번. 한 번의 계산 안이면 그 목록을 나눠 쓴다(받는 쪽은 고치지 않는다)."""
+    기억 = getattr(_한번, "소각", None)
+    if 기억 is not None and project in 기억:
+        return 기억[project]
     # --full-history: 경로를 걸면 git 이 병합된 가지 안의 생성·소각을 건너뛴다 — 가지 참조가 없는 거울에서도 찾게 한다
     r = _전체_log(project, "--full-history", "--diff-filter=D", "--name-only",
                   "--format=\x1e%H" + _구분 + "%(trailers:key=Loop-Issue,valueonly)" + _구분 + "%(trailers:key=Loop-Stage,valueonly)" + _구분,
@@ -3734,6 +3779,8 @@ def _소각_로그(project):
         f = rec.split(_구분)
         if len(f) == 4 and f[2].strip() == "burn" and f[1].strip():
             out.append((f[0].strip(), f[1].strip(), [x for x in f[3].splitlines() if x.strip()]))
+    if 기억 is not None:
+        기억[project] = out
     return out
 
 
@@ -3952,6 +3999,7 @@ def _합에_더하기(합, stem, 정보):
             올림("none:" + 이름)
 
 
+@_한번_읽기()
 def read_signals(items, qs):
     """(결과, 까닭). 결과는 프로젝트마다 {"name", "오류", "제목": {카드: (파일, 제목)}, "묶음": {"전체"·시나리오: 합}}.
     거르개 p·sc·from·to 에 맞는 **시작한 적이 있는 카드**(머리말 시작 또는 단계 커밋)만 센다. 기간은 카드 갱신 날짜 기준."""
@@ -4782,6 +4830,7 @@ def _비용_글(ctx, 실행):
     return _돈(sum(비용)) if 비용 else "—"
 
 
+@_한번_읽기()
 def read_retro(items, qs):
     """`/retro` 의 자료 — `(자료, 까닭)`. 예외를 내지 않는다 — 못 읽은 프로젝트는 `자료["오류"]` 한 줄이 되고 나머지 칸은 그대로 낸다."""
     qs = _비용품질_인자(qs)
@@ -4891,6 +4940,7 @@ _회고_CSS = """.rt-lv { display:inline-block; min-width:44px; padding:2px 6px;
 .rt-empty { color:var(--dim); font-size:13px; }
 .rt-sub { font-size:12px; color:var(--dim); }
 .sg-t form input { width:130px; }
+.rt-fold > summary { cursor:pointer; padding:6px 0; }
 """
 
 
@@ -5001,9 +5051,10 @@ def render_retro(qs, 자료, 까닭):
                     제목칸(z), z["근거수"], z["프로젝트수"], esc(z["새로나옴"]), esc(z["마지막"]), esc("미검토 %d / 전체 %d" % (z["미검토수"], len(z["출처상태"]))),
                     esc(z["채택"] or "—"), "예" if z["반영"] else "—", "예" if z["효과"] else "—",
                     ' <span class="rt-warn">오래 머묾</span>' if z["경고"] else "", 만들기, "<td>%s</td>" % 판정양식(z) if 검토["hq"] else ""))
-            if 행:
-                칸4 += ("<table class=\"sg-t\"><thead><tr><th>제안</th><th>카드 수</th><th>프로젝트 수</th><th>처음</th><th>마지막</th><th>검토</th><th>채택</th><th>반영</th>"
-                       "<th>효과 확인</th><th>카드로 만들기</th>%s</tr></thead><tbody>%s</tbody></table>" % ("<th>판정</th>" if 검토["hq"] else "", "".join(행)))
+            if 행:          # 기본은 접어 둔다 — 머리줄의 건수로 양을 본다
+                칸4 += ('<details class="rt-fold"><summary>미검토 제안 %d건</summary>'
+                       "<table class=\"sg-t\"><thead><tr><th>제안</th><th>카드 수</th><th>프로젝트 수</th><th>처음</th><th>마지막</th><th>검토</th><th>채택</th><th>반영</th>"
+                       "<th>효과 확인</th><th>카드로 만들기</th>%s</tr></thead><tbody>%s</tbody></table></details>" % (len(행), "<th>판정</th>" if 검토["hq"] else "", "".join(행)))
             else:
                 칸4 += '<p class="rt-empty">미검토 제안 없음 — 보관함 %d건</p>' % len(보관)
         else:
@@ -5047,6 +5098,8 @@ def render_retro(qs, 자료, 까닭):
         칸6 += ('<details class="rt"><summary><b>%s</b> %s %s <code>%s</code> <span data-k="%s">%s</span> <span data-k="%s">%s</span>%s</summary>%s</details>' % (
             esc(x["제목"]), esc(x["카드"]), esc(x["날짜"]), esc(x["커밋"][:7]), esc("회고:%s:막힘" % x["카드"], quote=True), esc(x["막힘"]),
             esc("회고:%s:비용" % x["카드"], quote=True), esc(x["비용"]), 요약글, 본문))
+    if 칸6:              # 기본은 접어 둔다 — 머리줄의 개수로 양을 본다
+        칸6 = '<details class="rt-fold"><summary>이 기간의 회고 %d개</summary>%s</details>' % (len(자료["회고"]), 칸6)
     칸들 = [("핵심 지표", "".join(칸1)), ("단계별 표", 칸2), ("멈춤 원인", 칸3),
           ("반복 지적에서 규칙까지", 칸4), ("바꾼 것의 효과", 칸5), ("이 기간의 회고", 칸6)]
     for i, (제목, 본문) in enumerate(칸들, 1):
