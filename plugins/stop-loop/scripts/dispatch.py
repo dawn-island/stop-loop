@@ -641,14 +641,7 @@ def align_cards(root, env):
     if err:
         return
     for rel in git("diff", "--name-only", "HEAD", tip, "--", "docs/backlog").stdout.splitlines():
-        if git("diff", "--quiet", "--", rel).returncode == 0 or git("diff", "--cached", "--quiet", "--", rel).returncode:
-            continue                                  # 작업 파일이 그대로이거나 색인을 사람이 건드렸다
-        old, new = git("show", "HEAD:" + rel), git("show", "%s:%s" % (tip, rel))
-        ent = git("ls-tree", tip, "--", rel).stdout.split()
-        if old.returncode or new.returncode or len(ent) < 3 \
-                or runner.card_without_keys(old.stdout) != runner.card_without_keys(new.stdout):
-            continue
-        git("update-index", "--cacheinfo", "%s,%s,%s" % (ent[0], ent[2], rel))
+        runner.align_card_index(root, rel, tip, env)
 
 
 def open_prs(project_path, cards, env):

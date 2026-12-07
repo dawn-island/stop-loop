@@ -1230,6 +1230,27 @@ def _merge_keys(mine, remote, base):
     return out, None
 
 
+def align_card_index(root, rel, tip, env=None):
+    """한 카드의 색인 항목을 원격 끝(`tip`)의 판으로 맞췄는지 `bool`. 작업 파일·`HEAD` 는 건드리지 않는다.
+
+    작업 파일이 색인과 다르고, 색인·`HEAD`·`tip` 의 세 판이 기계 열쇠 줄만 다를 때만 맞춘다 — 본문·사람 열쇠가
+    다르면(사람이 올린 것, 원격이 본문까지 바꾼 것) 맞추지 않아 사람의 고침을 덮지 않는다. 예외를 내지 않는다."""
+    git = lambda *a: _card_git(root, *a, env=env, timeout=CARD_GIT_TIMEOUT)       # noqa: E731
+    try:
+        if git("diff", "--quiet", "--", rel).returncode == 0:
+            return False
+        head, idx, new = git("show", "HEAD:" + rel), git("show", ":" + rel), git("show", "%s:%s" % (tip, rel))
+        ent = git("ls-tree", tip, "--", rel).stdout.split()
+        if head.returncode or idx.returncode or new.returncode or len(ent) < 3:
+            return False
+        base = card_without_keys(head.stdout)
+        if card_without_keys(idx.stdout) != base or card_without_keys(new.stdout) != base:
+            return False
+        return git("update-index", "--cacheinfo", "%s,%s,%s" % (ent[0], ent[2], rel)).returncode == 0
+    except Exception:                  # noqa: BLE001 — 색인 맞추기가 실행을 멈출 이유가 없다
+        return False
+
+
 def _remote_tip(root, url, env):
     """`(기준 가지, 끝 sha, 오류 문구)`. 주소로 부르고 객체만 받는다 — `origin/*` 참조와 `FETCH_HEAD` 를
     건드리지 않아 사람의 pull 과 참조 잠금으로 부딪히지 않는다."""
@@ -1377,6 +1398,13 @@ def card_push(path):
             kind, why, sha = _push_local(root, rel, card, mine)
         else:
             kind, why, sha = _push_remote(root, rel, card, mine, url, models)
+        if kind == "올림" and url and models.get("_handoff") != "local":
+            base, tip, err = _remote_tip(root, url, None)       # 본체가 평범한 pull 을 할 수 있게 색인만 원격 판으로 맞춘다
+            cur = _card_git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            shown = _card_git(root, "show", "%s:%s" % (tip, rel))
+            # 작업 파일에 사람이 고친 본문이 있으면 건드리지 않는다 — 그 사본은 사람의 것이고 정렬은 배차 직전(`align_cards`)이 한다
+            if not err and cur == base and shown.returncode == 0 and card_without_keys(shown.stdout) == card_without_keys(open(path, encoding="utf-8").read()):
+                align_card_index(root, rel, tip)
         out = {"repo": os.path.basename(root), "card": card, "결과": kind, "까닭": why, "커밋": sha,
                "때": dt.datetime.now().isoformat(timespec="seconds")}
         os.makedirs(CARD_PUSH_DIR, exist_ok=True)
@@ -1574,10 +1602,13 @@ def record_gate_block(state, stage, kind, text):
 
 
 def gate_kind_07(probs):
-    """07 막힌 문장 목록 → 「기계 검사 실패」(그 접두어 문장이 하나라도 있으면) · 「기능맵」(모두 기능맵 문장) · 「시험 증거」."""
+    """07 막힌 문장 목록 → 「기계 검사 실패」(그 접두어 문장이 하나라도 있으면) · 「기능맵」(모두 기능맵 문장) ·
+    「시나리오 시험」(모두 그 문장) · 「시험 증거」."""
     if any(p.startswith("기계 검사 실패:") for p in probs):
         return "기계 검사 실패"
-    return "기능맵" if all(p.startswith("기능맵:") for p in probs) else "시험 증거"
+    if all(p.startswith("기능맵:") for p in probs):
+        return "기능맵"
+    return "시나리오 시험" if all(p.startswith(SCENARIO_TEST_PREFIX) for p in probs) else "시험 증거"
 
 
 # 멈춤 기록의 `detail` 앞머리 → 멈춘 종류 (ISSUE-wf-retro-records-2026-11-24). 앞머리는 멈춤 자리의 글 그대로다.
@@ -1761,21 +1792,48 @@ def round_decision(state, num, findings):
     발동하는데 실행으로는 그 상황을 자연스럽게 만들기 어렵다.
     """
     rounds = state.setdefault("rounds", [])
-    seen = {k for r in rounds if r.get("stage") == num
-            for k in r.get("findingKeys", [])}
     keys = [finding_key(f) for f in findings]
-    repeated = bool(seen & set(keys))
+    targets = [finding_targets(f) for f in findings]
+    # 같은 스테이지 앞 회차 지적들 — (열쇠, 대상 집합 또는 None=대상 기록 없음)
+    prior = []
+    for rd in rounds:
+        if rd.get("stage") != num:
+            continue
+        ks = rd.get("findingKeys", [])
+        ts = rd.get("findingTargets")
+        ok = isinstance(ts, list) and len(ts) == len(ks)
+        for i, k in enumerate(ks):
+            prior.append((k, set(ts[i]) if ok and isinstance(ts[i], list) else None))
+
+    def same(k, t):
+        """앞 회차에 같은 지적이 있었는가 — 대상을 한쪽이라도 모르거나 겹치면 같다."""
+        for pk, pt in prior:
+            if pk == k and (not pt or not t or pt & set(t)):
+                return True
+        return False
+
+    flags = [same(k, t) for k, t in zip(keys, targets)]
+    repeated = any(flags)
+    # 열쇠는 같아도 대상이 달라 재발이 아닌 지적은 새 지적이다 — 세지 않으면
+    # 「새 지적 0건 → pass」로 반려가 통과로 새 버린다
+    new_count = len({k for k, fl in zip(keys, flags) if not fl})
     stage_rounds = sum(1 for r in rounds if r.get("stage") == num)
     action = stoploop.on_review_round({"reviewRounds": stage_rounds},
-                                      len(set(keys) - seen), repeated)
+                                      new_count, repeated)
     return action, repeated, keys
 
 
-def record_round(state, num, attempt, keys, target_path):
-    """회차를 남기고 진동인지 돌려준다. 같은 산출물로 돌아오면 진동이다."""
+def record_round(state, num, attempt, keys, target_path, findings=None):
+    """회차를 남기고 진동인지 돌려준다. 같은 산출물로 돌아오면 진동이다.
+
+    `findings` 를 받으면 `findingKeys` 와 같은 길이·순서로 `findingTargets` 를 더한다.
+    """
     rounds = state.setdefault("rounds", [])
-    rounds.append({"stage": num, "round": attempt, "findingKeys": keys,
-                   "diffHash": file_hash(target_path)})
+    entry = {"stage": num, "round": attempt, "findingKeys": keys,
+             "diffHash": file_hash(target_path)}
+    if findings is not None and len(findings) == len(keys):
+        entry["findingTargets"] = [finding_targets(f) for f in findings]
+    rounds.append(entry)
     return stoploop.detect_oscillation([r for r in rounds if r["stage"] == num])
 
 
@@ -2439,6 +2497,294 @@ def cite_carry_extra(num, problems):
     return ("\n[01 인용 미해결] 러너가 01 인용을 두 번 확인했으나 아래가 저장소와 맞지 않았다. "
             "보류하지 않고 진행한다 — 이 인용들이 판정 근거를 흔드는지 02 에서 판단한다:\n%s\n"
             % "\n".join("- " + p for p in problems))
+
+
+# ── 05 설계 표 대응 검사 (ISSUE-gate-05-completeness-2026-12-05) ─────────
+
+_FN_ID = re.compile(r'FN-(\d+)')
+_FN_RANGE = re.compile(r'FN-(\d+)\s*~\s*(?:FN-)?(\d+)')
+_DOD_ID = re.compile(r'DoD-(\d+)')
+_PLACEHOLDER = re.compile(r'\{[^{}]*\}')
+_HANGUL = re.compile(r'[가-힣]')
+_NOT_PLACEHOLDER = re.compile(r'[,:→]')
+_TABLE_HEADS = ("기능", "완료 조건 대응", "시험 시나리오", "증명 대응표", "가정 목록")
+
+
+def _fn_ids(cell):
+    """칸 안의 FN 식별자 집합 — `FN-1`=`FN-01`, `FN-a~FN-b` 는 범위로 펴고 `→` 는 둘뿐이다."""
+    ids = set()
+    for a, b in _FN_RANGE.findall(cell):
+        lo, hi = sorted((int(a), int(b)))
+        ids.update("FN-%02d" % n for n in range(lo, min(hi, lo + 99) + 1))
+    rest = _FN_RANGE.sub(" ", cell)
+    ids.update("FN-%02d" % int(n) for n in _FN_ID.findall(rest))
+    return ids
+
+
+def _dod_ids(cell):
+    return {"DoD-%d" % int(n) for n in _DOD_ID.findall(cell)}
+
+
+def _section_before_sub(text, head):
+    """`## <head>` 절의 줄 가운데 첫 `### ` 줄 앞까지."""
+    out = []
+    for line in _md_section(text, head):
+        if line.startswith("### "):
+            break
+        out.append(line)
+    return out
+
+
+def design_tables(text):
+    """`05-design.md` 의 다섯 표를 읽는다(FN-01). 못 읽으면 `{"unreadable": 이유}`. 예외를 올리지 않는다."""
+    try:
+        fns, dods, scenarios, proof, assume, cells = {}, {}, [], set(), [], []
+        origins = {}
+        for head in _TABLE_HEADS:
+            lines = _section_before_sub(text, head) if head == "시험 시나리오" else _md_section(text, head)
+            for row in _table_rows(lines):
+                cells.append((head, row[0] if row else "", row))
+                first = row[0] if row else ""
+                if head == "기능" and _FN_ID.match(first):
+                    fns[_fn_ids(first).pop()] = _dod_ids(row[2]) if len(row) > 2 else set()
+                elif head == "완료 조건 대응" and _DOD_ID.match(first):
+                    d_id = _dod_ids(first).pop()
+                    dods[d_id] = _fn_ids(row[2]) if len(row) > 2 else set()
+                    origins[d_id] = row[1] if len(row) > 1 else ""
+                elif head == "시험 시나리오" and first:
+                    scenarios.append((first, _fn_ids(row[2]) if len(row) > 2 else set()))
+                elif head == "증명 대응표":
+                    proof |= _dod_ids(first)
+                elif head == "가정 목록" and len(row) > 2:
+                    assume.append(row[2])
+        if not fns:
+            return {"unreadable": "「기능」 표에 FN-<수> 행이 없다"}
+        if not dods:
+            return {"unreadable": "「완료 조건 대응」 표에 DoD-<수> 행이 없다"}
+        return {"fns": fns, "dods": dods, "scenarios": scenarios, "proof": proof,
+                "assume": assume, "cells": cells, "origins": origins}
+    except Exception as e:      # 검사는 걸 수만 있지 실행을 깨지 않는다
+        return {"unreadable": "표를 읽다 오류: %s" % e}
+
+
+SCENARIO_TEST_PREFIX = "시나리오 시험:"
+_SCENARIO_ID = re.compile(r"^([A-Z]+)-?(\d+)([a-z]?)$")
+
+
+def scenarios_to_test(text):
+    """`05-design.md` 글 → 07 이 시험으로 보일 시나리오 번호 목록(표에 적힌 순서). 층 칸에 「수동」이 든 행과
+    첫 칸이 번호 꼴이 아닌 행은 뺀다. 표를 못 읽으면 None. 예외를 올리지 않는다."""
+    t = design_tables(text)
+    if "unreadable" in t:
+        return None
+    return [row[0] for head, first, row in t["cells"]
+            if head == "시험 시나리오" and _SCENARIO_ID.match(first)
+            and not (len(row) > 1 and "수동" in row[1])]
+
+
+def scenario_in(sid, text):
+    """번호 `sid`(`S-01` 꼴)가 글에 있는가 — 접두 뒤 `-` 는 있어도 없어도, 수 앞 0 은 몇 개여도 맞고,
+    앞에 숫자가 오거나 뒤에 영숫자가 오면 안 맞는다. 대소문자를 가린다."""
+    m = _SCENARIO_ID.match(sid)
+    if not m:
+        return False
+    pre, num, suf = m.groups()
+    return bool(re.search(r"(?<![0-9])%s-?0*%d%s(?![0-9A-Za-z])" % (re.escape(pre), int(num), re.escape(suf)), text))
+
+
+def scenario_test_problems(project, wd, base, hints=None):
+    """07 게이트: 05 설계의 시나리오 번호마다 이 가지에서 커밋된 바뀐 시험 파일에 번호가 있는가.
+    빠진 번호가 있으면 「시나리오 시험: …」 문장 하나, 아니면(확인할 수 없는 경우 포함) 빈 목록.
+    고칠 점 회차(`07-fix.md` 「## 고칠 점」에 항목이 있음)는 대조하지 않는다. 예외를 올리지 않는다."""
+    try:
+        if _section_items(wd, "07-fix.md", "고칠 점", "\0"):
+            return []
+        with open(os.path.join(wd, "05-design.md"), encoding="utf-8") as fh:
+            ids = scenarios_to_test(fh.read())
+        if not ids:
+            return []
+        changed = _changed_or_none(project, base)
+        if changed is None:
+            return []
+        words = [w.lower() for w in (hints or ("test", "spec"))]
+        body = ""
+        for f in changed:
+            low = f.lower()
+            if low.endswith(".md") or not any(w in low for w in words):
+                continue
+            try:
+                with open(os.path.join(project, f), encoding="utf-8", errors="replace") as fh:
+                    body += fh.read() + "\n"
+            except OSError:
+                pass
+        missing = [i for i in ids if not scenario_in(i, body)]
+        if not missing:
+            return []
+        return ["%s 05 설계의 시나리오 %s 를 담은 시험이 이 가지에서 바뀐 시험 파일에 없다 — 시험 이름이나 본문에 "
+                "번호(예: S-03·S03)를 담는다. 시험 대신 수동 확인할 시나리오는 05-design.md 시나리오 표의 "
+                "층 칸에 「수동」이 있어야 건너뛴다" % (SCENARIO_TEST_PREFIX, ", ".join(missing))]
+    except Exception:       # 검사는 걸 수만 있지 실행을 깨지 않는다
+        return []
+
+
+_CARD_ITEM = re.compile(r'^(?:\d+\.|[-*])\s+(\S.*)$')
+_CODE_SPAN = re.compile(r'(`+)(?:(?!\1).)+?\1')       # 역따옴표 하나·둘 …로 감싼 코드 구간
+
+
+def card_items(card_path):
+    """카드 「## 완료 조건」 절의 항목 문장 목록. 절이 없거나 항목이 0개거나 못 읽으면 None(FN-02)."""
+    try:
+        with open(card_path, encoding="utf-8") as fh:
+            lines = _md_section(fh.read(), "완료 조건")
+    except (OSError, ValueError):
+        return None
+    items = [m.group(1).strip() for m in (_CARD_ITEM.match(l) for l in lines) if m]
+    return items or None
+
+
+def _norm_text(s):
+    return re.sub(r'[\W_]+', '', s).lower()
+
+
+def _text_matches(item, origin):
+    a, b = _norm_text(item), _norm_text(origin)
+    if not a or not b:
+        return False
+    return a in b or b in a or a[:15] in b
+
+
+_ITEM_BAR = re.compile(r'\\?\|')
+
+
+def _item_matches(item, origin):
+    """완료 조건 문장이 「이슈 원문의 완료 조건」 칸에 들어 있는지 — 기호·공백을 빼고 포함, 앞 15자 일치.
+    통째로 안 맞고 항목에 `|`(`\\|`)가 있으면 나눈 조각마다 같은 기준을 댄다. 역따옴표 구간을 빼고
+    기호·공백을 뺀 길이가 8자 이상인 조각만 쓴다 — ID 조각·시험 명령 조각만 맞는 것은 대응이 아니다."""
+    if _text_matches(item, origin):
+        return True
+    parts = _ITEM_BAR.split(item)
+    if len(parts) < 2:
+        return False
+    for part in parts:
+        bare = _CODE_SPAN.sub("", part)
+        if len(_norm_text(bare)) >= 8 and _text_matches(bare, origin):
+            return True
+    return False
+
+
+def table_link_problems(t, items):
+    """표끼리의 대응 문제를 문장 목록으로(FN-03). `items` 는 카드 완료 조건 문장 목록(모르면 None).
+    완료 조건 항목에 대응하는 DoD 가 없는 것만 건다 — DoD 가 더 많은 것은 통과다."""
+    out = []
+    fns, dods = t["fns"], t["dods"]
+    origins = t.get("origins", {})
+    for i, item in enumerate(items or [], 1):
+        if not any(_item_matches(item, o) for o in origins.values()):
+            out.append("완료 조건 %d번 「%s」 에 대응하는 DoD 가 없다" % (i, item[:40]))
+    for d in sorted(dods, key=lambda x: int(x[4:])):
+        if not dods[d] and not any(d in ds for ds in fns.values()):
+            out.append("%s 에 만족시키는 FN 이 없다" % d)
+    covered = set()
+    for _, ids in t["scenarios"]:
+        covered |= ids
+    for f in sorted(fns):
+        if f not in covered:
+            out.append("%s 에 시험 시나리오가 없다" % f)
+    if not any(len(ids) >= 2 for _, ids in t["scenarios"]):
+        out.append("여러 FN 을 엮는 시나리오가 없다")
+    for d in sorted(dods, key=lambda x: int(x[4:])):
+        if d not in t["proof"]:
+            out.append("%s 가 증명 대응표에 없다" % d)
+    return out
+
+
+def _placeholder(cell):
+    """역따옴표 밖 `{…}` 가운데 틀 자리표시 꼴인 첫 묶음 — 한글이 있고 `,` `:` `→` 가 없다.
+    집합(`{A, hq}`)·사전(`{01: 6}`)·흐름(`{a→b}`)·한글 없는 묶음·빈 묶음은 자리표시가 아니다."""
+    for m in _PLACEHOLDER.finditer(_CODE_SPAN.sub("", cell)):
+        inner = m.group(0)[1:-1]
+        if _HANGUL.search(inner) and not _NOT_PLACEHOLDER.search(inner):
+            return m.group(0)
+    return None
+
+
+def table_blank_problems(t):
+    """다섯 표의 빈칸·역따옴표 밖 틀 자리표시 꼴 `{…}`(FN-04, `_placeholder`)."""
+    out = []
+    for head, first, row in t["cells"]:
+        if any(not c.strip() for c in row):
+            out.append("%s `%s`: 빈칸" % (head, first))
+        for c in row:
+            ph = _placeholder(c)
+            if ph:
+                out.append("%s `%s`: 자리표시 `%s` 가 남았다" % (head, first, ph))
+                break
+    return out
+
+
+def assumption_path_problems(project, wd, t):
+    """가정 목록 근거 칸의 경로가 작업 트리에서 추적되는지(FN-05). 실행 디렉터리 산출물은 문제 없음."""
+    tracked, err = _git_tracked(project)
+    if tracked is None:
+        print("       · 05 표: 가정 근거 추적 확인을 건너뛴다 — %s" % err)
+        return []
+    wd_real = os.path.realpath(wd)
+    out = []
+    for cell in t["assume"]:
+        text = cell.strip()
+        if text.startswith("`") and text.count("`") >= 2:
+            text = text[1:].replace("`", "", 1)
+        got = _split_cite(text)
+        if not got:
+            continue
+        path = got[0]
+        norm = os.path.normpath(path)
+        if norm in tracked or any(p.startswith(norm + "/") for p in tracked):
+            continue
+        full = os.path.realpath(os.path.join(project, norm))
+        if "/" not in path:
+            full_wd = os.path.join(wd_real, norm)
+            if os.path.isfile(full_wd):
+                continue
+        if full.startswith(wd_real + os.sep) and os.path.isfile(full):
+            continue
+        out.append("가정 목록 `%s`: %s" % (path, "추적 안 됨" if os.path.exists(full) else "없는 경로"))
+    return out
+
+
+def design_table_problems(project, wd, issue):
+    """05 설계 표 검사를 엮는다(FN-06) → (문제 목록, 못 읽은 이유). 예외를 올리지 않는다."""
+    try:
+        with open(os.path.join(wd, "05-design.md"), encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, ValueError) as e:
+        return [], "05-design.md 를 못 읽었다: %s" % e
+    try:
+        t = design_tables(text)
+        if "unreadable" in t:
+            return [], t["unreadable"]
+        return (table_link_problems(t, card_items(issue)) + table_blank_problems(t)
+                + assumption_path_problems(project, wd, t)), None
+    except Exception as e:
+        return [], "표 검사 오류: %s" % e
+
+
+def table_carry_extra(num, problems):
+    """05 표가 두 번째에도 걸렸으면 06 위임문에 붙이는 글 — 06 검증자가 판단한다(FN-08)."""
+    if num != "06" or not problems:
+        return ""
+    return ("\n[05 표 미해결] 러너가 05 표 대응을 두 번 확인했으나 아래가 맞지 않았다. "
+            "보류하지 않고 진행한다 — 이 문제가 설계를 흔드는지 06 에서 판단한다:\n%s\n"
+            % "\n".join("- " + p for p in problems))
+
+
+def scn_carry_extra(num, problems):
+    """07 의 시나리오 시험 확인이 두 번째에도 걸렸으면 08 위임문에 붙이는 글 — 08 검증자가 판단한다."""
+    if num != "08" or not problems:
+        return ""
+    return ("\n[07 시나리오 시험 미해결] 러너가 05 설계의 시나리오마다 시험이 있는지 두 번 확인했으나 아래가 "
+            "비었다. 보류하지 않고 진행한다 — 빠진 시나리오가 실제로 시험 없이 남았는지(번호만 못 찾은 것인지) "
+            "08 에서 판단한다:\n%s\n" % "\n".join("- " + p for p in problems))
 
 
 def citation_problems(project, wd):
@@ -3404,6 +3750,43 @@ def finding_key(f):
         return "%s@%s" % (f.get("kind", ""), where)
     what = " ".join(str(f.get("what", "")).split())[:80]
     return "%s|%s" % (f.get("kind", ""), what)
+
+
+_LINE_TAIL = re.compile(r"[:#]L?\d+([-~]\d+)?$")
+_TOKEN_SPLIT = re.compile(r"[\s()\[\]{}\"'「」『』“”‘’:,;·]+")
+_FILE_EXT = (".py", ".json", ".md", ".sh", ".yaml", ".yml", ".html", ".txt")
+_IDENT = re.compile(r"[A-Za-z0-9_\-./]+")
+
+
+def finding_targets(f):
+    """지적이 가리키는 대상의 집합 — 정렬된 목록. 열쇠가 같아도 대상이 다르면 다른 지적이다.
+
+    (1) `where`·`what` 안 짝 맞는 역따옴표 토막, (2) `what` 본문의 경로·파일 이름·
+    `snake_case` 식별자 낱말. 끝의 줄번호는 뗀다. `where` 문자열 자체는 넣지 않는다 —
+    열쇠가 이미 `where` 로 같아 항상 겹친다. 뽑지 못하면 빈 목록이다(열쇠만 비교).
+    """
+    if not isinstance(f, dict):
+        return []
+    out = set()
+    body = ""
+    for field in ("where", "what"):
+        text = f.get(field)
+        if not isinstance(text, str):
+            continue
+        for seg in re.findall(r"`([^`\n]+)`", text):
+            seg = _LINE_TAIL.sub("", " ".join(seg.split()))
+            if seg:
+                out.add(seg)
+        if field == "what":
+            body = re.sub(r"`[^`\n]+`", " ", text).replace("`", " ")
+    for tok in _TOKEN_SPLIT.split(body):
+        tok = re.sub(r"[가-힣]+$", "", tok).rstrip(".-")
+        tok = _LINE_TAIL.sub("", tok)
+        if not tok or not _IDENT.fullmatch(tok):
+            continue
+        if "/" in tok or tok.endswith(_FILE_EXT) or "_" in tok:
+            out.add(tok)
+    return sorted(out)
 
 
 def file_hash(path):
@@ -5073,6 +5456,8 @@ def main(argv):
     redo = set()       # 02 반려 되돌림 뒤 이어받기 판단에서 빼는 단계
     tried = {}         # 단계 → 이번 실행에서 쓴 마지막 시도 번호 (다시 들어오면 이어 센다)
     cite_carry = []    # 01 인용이 두 번째에도 걸렸을 때 그 목록 — 02 위임문에 붙인다(멈추지 않는다)
+    table_carry = []   # 05 표가 두 번째에도 걸렸을 때 그 목록 — 06 위임문에 붙인다(멈추지 않는다)
+    scn_carry = []     # 07 시나리오 시험 확인이 두 번째에도 걸렸을 때 그 목록 — 08 위임문에 붙인다(멈추지 않는다)
     asked = set()      # 이번 실행에서 PM(07a)에게 이미 물은 정할 것 원문 — 같은 것은 두 번 묻지 않는다
     human_left = False  # 이번 실행의 07a 답에 사람 결정 라벨이 있었는가 — 그 뒤 07 이 새 정할 것을 또 적으면 멈춘다
     mockup_cache = []  # 06 직전 캡처 결과 — 묶음 실행에서 02 시점과 06 시점이 같은 그림을 쓴다
@@ -5156,7 +5541,9 @@ def main(argv):
         prompt = delegate_text(num, name, outp, issue, wd,
                                extra=gate_extra + scope_recheck_extra(num, a.resume, outp)
                                + (mockup_extra() if num == "06" else "")
-                               + cite_carry_extra(num, cite_carry),
+                               + cite_carry_extra(num, cite_carry)
+                               + table_carry_extra(num, table_carry)
+                               + scn_carry_extra(num, scn_carry),
                                models=models)
         if num == "07":
             prompt += human_answer_note(wd)     # 사람이 보드에서 고른 답이 있으면 「구현할 답」이라는 뜻을 위임문이 말한다
@@ -5220,7 +5607,7 @@ def main(argv):
                              models.get("07") or models.get("loop-worker"), tp,
                              used=LAST_RESULT.get("model"),
                              effort=bump_effort(effort_of(models, "07", "loop-worker")))
-                oscillated = record_round(state, "10", len(state["rounds"]) + 1, keys, tp)
+                oscillated = record_round(state, "10", len(state["rounds"]) + 1, keys, tp, findings)
                 state["counters"]["reviewRounds"] = len(state["rounds"])
                 if oscillated:
                     state["stages"]["10"] = {"status": "failed", "reason": "진동"}
@@ -5276,7 +5663,8 @@ def main(argv):
         if merged and num in MERGED:
             f = [x for x in order if x[0] == MERGED[num]][0]
             follow = delegate_text(f[0], f[1], os.path.join(wd, f[3]), issue, wd,
-                                   extra=mockup_extra() if f[0] == "06" else "", models=models)
+                                   extra=(mockup_extra() if f[0] == "06" else "")
+                                   + table_carry_extra(f[0], table_carry), models=models)
             mprompt = merged_delegate(prompt, follow, f[0])
         base = tried.get(num, 0)
         for attempt in range(base + 1, base + 7):  # 상한은 엔진이 쥔다. 이건 안전망
@@ -5473,6 +5861,34 @@ def main(argv):
                         mprompt = merged_delegate(prompt, follow, MERGED[num])
                     continue
 
+            # 05 표 대응 확인 — 06 을 띄우기 전에 표끼리의 대응을 본다(ISSUE-gate-05-completeness-2026-12-05).
+            # 05 의 첫 회차만 이 자리를 지난다 — 06 반려 뒤 수정 회차는 FIXERS 로 다른 자리에서 돈다.
+            # 계수는 틀 검사(`"05"`)와 따로 센다. 표를 못 읽으면 걸지 않는다.
+            # 크기 S 의 06 몫 위임문(follow)은 02 차례 앞에서 한 번 만들어지므로 05 가 정한 table_carry 가 이미 있다.
+            tprobs = []
+            if num == "05":
+                tprobs, tunread = design_table_problems(project, wd, issue)
+                if tunread:
+                    print("       · 05 표 기계 확인 못함 — %s" % tunread)
+                    stoploop.append_event(events, {"stage": num, "check": "표",
+                                                   "result": "기계 확인 못함", "why": tunread})
+                if not tprobs:
+                    table_carry = []
+            if tprobs:
+                print("       ! 05 표가 서로 맞지 않는다:")
+                for p_ in tprobs:
+                    print("         %s" % p_)
+                stoploop.append_event(events, {"stage": num, "gate": "표", "problems": tprobs})
+                record_gate_block(state, num, "표 검사", tprobs[0])
+                if stoploop.on_gate_fail(state["counters"], num + "-표") == "break":
+                    table_carry = list(tprobs)
+                    print("       · 표가 두 번째에도 맞지 않는다 — 06 위임문에 목록을 붙이고 진행한다")
+                else:
+                    prompt += ("\n\n[고칠 표] 앞 시도의 05 표가 서로 맞지 않는다 — 고친다. 앞 산출물: %s\n%s"
+                               % (outp + ".r%d" % attempt, "\n".join("- " + p_ for p_ in tprobs)))
+                    os.rename(outp, outp + ".r%d" % attempt)
+                    continue
+
             if not is_gate:
                 pending = [d for d in decision_items(wd) if d not in asked] if num == "07" else []
                 if pending and human_left:     # 사람 결정이 남았는데 07 이 또 새 정할 것을 적었다 — 헛돎
@@ -5544,6 +5960,19 @@ def main(argv):
                     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
                     import featuremap_check  # noqa: E402 — ledger 와 같은 방식(함수 안 가져오기)
                     probs += ["기능맵: " + x for x in featuremap_check.check(project) or []]
+                    sprobs = scenario_test_problems(project, wd, state.get("tddBase"), **hints)
+                    scn_carry = []
+                    if sprobs and stoploop.on_gate_fail(state["counters"], "07-시나리오") == "break":
+                        # 두 번째에도 걸렸다 — 멈추지 않는다. 빠진 번호를 08 위임문에 붙여 08 이 판단한다
+                        # (hq-2026-12-06-5). 실패 기록은 그대로 남긴다.
+                        scn_carry = list(sprobs)
+                        for x in sprobs:
+                            print("       ! %s" % x)
+                        stoploop.append_event(events, {"stage": "07", "gate": "tdd", "problems": sprobs})
+                        record_gate_block(state, "07", "시나리오 시험", sprobs[0])
+                        print("       · 시나리오 시험이 두 번째에도 비었다 — 08 위임문에 목록을 붙이고 진행한다")
+                    else:
+                        probs += sprobs
                     if probs:
                         for x in probs:
                             print("       ! %s" % x)
@@ -5702,7 +6131,7 @@ def main(argv):
                 commit_stage(project, wd, num + "-fix", issue_id, attempt, fa,
                              models.get(target[:2]) or models.get(fa), tp, used=LAST_RESULT.get("model"),
                          effort=bump_effort(effort_of(models, target[:2], fa)))
-                oscillated = record_round(state, num, attempt, keys, tp)
+                oscillated = record_round(state, num, attempt, keys, tp, findings)
                 # 참고용 합계 — 실행 전체에서 계속 결정을 받은 새 지적 반려의 수.
                 # 판단에는 더 쓰지 않는다(회차 상한은 round_decision 이 rounds 에서
                 # 스테이지별로 다시 센다).
