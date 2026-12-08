@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "workflows", "stop-loop", "engine"))
@@ -876,14 +877,17 @@ def tdd_evidence(project, wd, base=None, hints=None):
         problems.append("빨강 증거 없음 — 실패 출력이 07-changes.md 에 없다")
 
     def commits(include_tests):
+        # 한글 경로를 감싸지 않게 읽는다 — 감싸면 `.workflow/` 로 시작하지 않아 아래 빼기가 빗나간다.
         out = subprocess.run(
-            ["git", "log", "--format=%H", "--name-only", "--reverse"],
+            ["git", "-c", "core.quotepath=false", "log", "--format=%H", "--name-only", "--reverse"],
             cwd=project, capture_output=True, text=True).stdout
         seen, cur = [], None
         for line in out.splitlines():
             if re.fullmatch(r"[0-9a-f]{40}", line):
                 cur = line
-            elif line.strip():
+            elif line.strip() and not line.startswith(".workflow/"):
+                # 실행 폴더는 러너가 단계마다 커밋하는 산출물이다(07a 답 등) — 시험도 구현도 아니다.
+                # 커밋을 통째로 빼지 않고 이 경로만 분류에서 뺀다: 같은 커밋에 실린 작업자의 소스는 그대로 센다.
                 low = line.lower()
                 is_test = not low.endswith(".md") and any(w.lower() in low for w in words)
                 if is_test == include_tests and cur not in seen:
@@ -1102,26 +1106,20 @@ def _decision_key(item):
     return item.split(" — 고를 수 있는 것:")[0].strip()
 
 
-def _answered_decisions(wd, labels=("[답함]", "[사람 결정]", "[사람 몫]")):
-    """`07-answers.md` 「## 답」 표 첫 칸 — PM 이 답을 단(어느 라벨이든) 정할 것의 한 문장."""
-    try:
-        with open(os.path.join(wd, "07-answers.md"), encoding="utf-8") as fh:
-            text = fh.read()
-    except OSError:
-        return set()
-    sec = re.search(r"^## 답[ \t]*$(.*?)(?=^#{1,2} |\Z)", text, re.S | re.M)
-    keys = set()
-    for line in (sec.group(1).splitlines() if sec else []):
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if line.strip().startswith("|") and len(cells) >= 2 and cells[1] in labels:
-            keys.add(cells[0])
-    return keys
+NO_REASON = "[근거 없음]"      # 근거 칸이 빈 [답함] — 답하지 않은 것으로 센다(PM 정의: 근거 없는 답은 사람 결정)
 
 
-def _answer_rows(wd):
-    """`07-answers.md` 「## 답」 표의 `[(정할 것, 라벨)]` — 표 차례대로."""
+def _row_label(cells):
+    """답 표 한 줄의 라벨 — `[답함]` 인데 근거 칸(넷째)이 없거나 비었으면 `NO_REASON`."""
+    if cells[1] == "[답함]" and (len(cells) < 4 or cells[3] in ("", "—", "-")):
+        return NO_REASON
+    return cells[1]
+
+
+def _answer_table(wd, name="07-answers.md"):
+    """답 표의 줄 `[칸 목록]` — 「## 답」 절의 표 줄 가운데 칸이 둘 이상인 것, 표 차례대로. 파일이 없으면 빈 목록."""
     try:
-        with open(os.path.join(wd, "07-answers.md"), encoding="utf-8") as fh:
+        with open(os.path.join(wd, name), encoding="utf-8") as fh:
             text = fh.read()
     except OSError:
         return []
@@ -1130,8 +1128,44 @@ def _answer_rows(wd):
     for line in (sec.group(1).splitlines() if sec else []):
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if line.strip().startswith("|") and len(cells) >= 2:
-            rows.append((cells[0], cells[1]))
+            rows.append(cells)
     return rows
+
+
+def _answered_decisions(wd, labels=("[답함]", "[사람 결정]", "[사람 몫]")):
+    """`07-answers.md` 「## 답」 표 첫 칸 — 라벨이 `labels` 가운데 하나인 정할 것의 한 문장. 근거 없는 [답함] 은 `NO_REASON` 이다."""
+    return {cells[0] for cells in _answer_table(wd) if _row_label(cells) in labels}
+
+
+def _answer_rows(wd):
+    """`07-answers.md` 「## 답」 표의 `[(정할 것, 라벨)]` — 표 차례대로. 근거 없는 [답함] 의 라벨은 `NO_REASON`."""
+    return [(cells[0], _row_label(cells)) for cells in _answer_table(wd)]
+
+
+PM_DECIDED_HEAD = "PM 이 정함"
+
+
+def pm_decided(wd):
+    """PM 이 사람 대신 정한 것 `[(출처, 물음, 답, 까닭)]` — 03a 「## 답」 표의 [답함]·[기본안] 줄과 07a 「## 답」 표의 [답함] 줄,
+    이 차례로. 표 줄이 넷 칸보다 짧거나 파일이 없으면 그 줄·파일은 없는 것이다. PR 본문과 카드 `PM정함` 이 이것을 보인다 —
+    사람이 나중에 뒤집을 수 있게."""
+    out, kept = [], set(kept_human(wd))
+    for src, name, labels in (("03a", "03-answers.md", ("[답함]", "[기본안]")), ("07a", "07-answers.md", ("[답함]",))):
+        for cells in _answer_table(wd, name):
+            if src == "07a" and cells[0] in kept:
+                continue                         # 한 번 사람에게 올린 결정은 PM 이 정한 것이 아니다
+            if cells[1] in labels and not any("{" in c for c in cells):
+                why = cells[3] if len(cells) > 3 and cells[3] not in ("", "—", "-") else "적지 않음 — 답하지 않은 것으로 센다"
+                out.append((src, cells[0], cells[2] if len(cells) > 2 else "", why))
+    return out
+
+
+def pm_decided_section(decided):
+    """인계 문서(PR 본문)의 「## PM 이 정함」 절. 없으면 빈 글 — 본문이 지금과 같다."""
+    if not decided:
+        return ""
+    return ("## %s\n\n사람 대신 PM 이 근거를 대고 정한 것이다. 뒤집으려면 이 PR 에 고칠 점을 보낸다.\n\n%s\n\n"
+            % (PM_DECIDED_HEAD, "\n".join("- [%s] %s — 답: %s — 까닭: %s" % x for x in decided)))
 
 
 def _decision_obj(item):
@@ -1139,6 +1173,26 @@ def _decision_obj(item):
     text = " ".join(item.split())
     key, _, opts = text.partition(" — 고를 수 있는 것:")
     return {"정할 것": key.strip(), "안": [o.strip() for o in opts.split(" · ") if o.strip()] if opts else []}
+
+
+KEPT_HUMAN = "07-사람결정.json"      # 한 번 사람에게 올린 결정 — 실행이 끝날 때까지 PM 이 거둘 수 없다
+
+
+def kept_human(wd):
+    """실행 폴더에 남긴 「한 번 사람에게 올린 결정」 목록. 없거나 못 읽으면 빈 목록."""
+    try:
+        with open(os.path.join(wd, KEPT_HUMAN), encoding="utf-8") as fh:
+            got = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    return [x for x in got if isinstance(x, str) and x] if isinstance(got, list) else []
+
+
+def keep_human(wd, keys):
+    """`keys` 를 「한 번 사람에게 올린 결정」에 더한다(앞 것은 지우지 않는다)."""
+    have = kept_human(wd)
+    with open(os.path.join(wd, KEPT_HUMAN), "w", encoding="utf-8") as fh:
+        json.dump(have + [k for k in keys if k not in have], fh, ensure_ascii=False)
 
 
 def human_decisions(wd):
@@ -1154,7 +1208,7 @@ def human_decisions(wd):
             out.append(obj)
     olds = None
     for key, lab in _answer_rows(wd):
-        if lab not in ("[사람 결정]", "[사람 몫]") or key in seen:
+        if lab not in ("[사람 결정]", "[사람 몫]", NO_REASON) or key in seen:
             continue
         if olds is None:
             try:
@@ -1170,6 +1224,10 @@ def human_decisions(wd):
                 break
         seen.add(key)
         out.append(found or {"정할 것": key, "안": []})
+    for key in kept_human(wd):              # 한 번 사람에게 올린 결정 — PM 이 뭐라고 답했든 그대로 남긴다
+        if key not in seen:
+            seen.add(key)
+            out.append({"정할 것": key, "안": []})
     return out
 
 
@@ -1216,6 +1274,12 @@ def human_items(wd):
     answered = _answered_decisions(wd)
     found += [("07a", "%s — 올린 까닭: PM 이 답하지 않은 정할 것" % d)
               for d in decision_items(wd) if _decision_key(d) not in answered]
+    listed = {_decision_key(d) for d in decision_items(wd)}
+    found += [("07a", "%s — 올린 까닭: PM 이 근거 없이 답했다" % k)
+              for k in sorted(_answered_decisions(wd, (NO_REASON,)) - listed)]
+    named = {x.split(" — ", 1)[0].strip() for src, x in found if src == "07a"}
+    found += [("07a", "%s — 올린 까닭: 한 번 사람에게 올린 결정이다(PM 이 거두지 않는다)" % k)
+              for k in kept_human(wd) if k not in named]
     return found
 
 
@@ -1290,7 +1354,8 @@ def backlog_set(_push_keys=None, **fields):
 
 # ── 카드 머리말 원격 커밋 (ISSUE-sc02-e2-card-push-2026-11-20) ──────────────
 # 기계가 고치는 머리말 열쇠. 카드 본문과 사람이 쓰는 열쇠(기기·시나리오 …)는 올리지 않는다.
-CARD_KEYS = ("상태", "단계", "시작", "누적", "멈춘이유", "멈춘종류", "차례", "갱신", "재인계", "돈기계", "정할것", "요청결과")
+CARD_KEYS = ("상태", "단계", "시작", "누적", "멈춘이유", "멈춘종류", "차례", "갱신", "재인계", "돈기계", "정할것", "요청결과",
+             "PM정함")
 # 저장소 밖 결과 폴더. 가져오기만 해서는 꺼져 있다 — 맨 아래 진입점 블록이 명령으로 띄울 때만 켠다.
 CARD_PUSH_DIR = None
 # 배차 거울 뿌리(`dispatch.mirror_path` 의 위). 러너·배차가 함께 읽는다 — 명령으로 띄울 때만 켠다.
@@ -1308,6 +1373,151 @@ RETRY_TRANSIENT = ("could not resolve host", "temporary failure in name resoluti
                    "timeout", "connection reset", "connection refused", "network is unreachable",
                    "no such host", "error connecting to api.github.com", "remote end hung up",
                    "early eof", "tls handshake", "http 500", "http 502", "http 503", "http 504")
+
+
+# ── 넘김 표지 — 같은 카드의 러너가 둘 돌지 않게(배차·손으로 띄운 러너가 함께 쓴다) ──────────────
+# `<HANDED_DIR>/<프로젝트 경로 해시>/<카드 파일>.json` = {"pid", "시작"(그 프로세스의 `ps -o lstart=`), "때"}.
+# 살아 있음은 pid 와 시작 시각이 함께 맞을 때뿐이다 — 재부팅 뒤 남은 표지·pid 재사용을 산 것으로 보지 않는다.
+# 가져오기만 해서는 꺼져 있다(시험이 진짜 ~/.stop-loop 를 건드리지 않게) — 진입점이 켠다.
+HANDED_DIR = None
+_held_mark = None        # 이 러너가 쥔 표지 (프로젝트, 카드 파일) — 끝날 때 지운다
+
+
+def mark_path(hdir, project, card_file):
+    key = hashlib.sha1(os.path.abspath(project).encode("utf-8")).hexdigest()[:12]
+    # 한글 파일 이름은 배차(listdir)와 사람이 넘긴 경로가 NFC·NFD 로 다를 수 있다 — 한 꼴로 맞춰 같은 카드의 표지가 둘 생기지 않게
+    return os.path.join(hdir, key, unicodedata.normalize("NFC", card_file) + ".json")
+
+
+_C_LOCALE = {"LC_ALL": "C", "LANG": "C"}
+START_SLACK = 2          # 시작 시각(초)을 견줄 때 두는 여유 — ps 의 초 단위 반올림
+
+
+def _ps(pid, field):
+    """`ps -o <field>= -p <pid>` 를 C 로캘로 — 로캘에 따라 글이 달라지지 않게. 없거나 못 읽으면 None."""
+    try:
+        r = subprocess.run(["ps", "-o", field + "=", "-p", str(int(pid))], capture_output=True, text=True, timeout=10,
+                           env=dict(os.environ, **_C_LOCALE))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    out = " ".join(r.stdout.split())
+    return out if r.returncode == 0 and out else None
+
+
+def proc_start(pid):
+    """프로세스 시작 시각 — 에포크 초(정수). C 로캘의 `ps -o lstart=` 를 읽어 바꾼다. 없거나 못 읽으면 None."""
+    out = _ps(pid, "lstart")
+    if not out:
+        return None
+    try:
+        return int(time.mktime(time.strptime(out, "%a %b %d %H:%M:%S %Y")))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _read_mark(path):
+    """표지 내용 사전. 없으면 None, 못 읽으면(쓰는 중) {}."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            got = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def mark_live(path):
+    """표지가 산 프로세스의 것인가 — pid 가 살아 있고 그 시작 시각이 표지와 같을 때만. 쓰는 중이라 못 읽는 표지는
+    1분까지 산 것으로 본다(모르면 넘기지 않는 쪽). 시작 시각이 없거나 다르거나 못 읽으면 죽은 것이다."""
+    got = _read_mark(path)
+    if got is None:
+        return False
+    if not got:
+        try:
+            return time.time() - os.path.getmtime(path) < 60
+        except OSError:
+            return False
+    pid = got.get("pid")
+    if not (isinstance(pid, int) and not isinstance(pid, bool)):
+        return False
+    start = got.get("시작초")
+    if isinstance(start, int) and not isinstance(start, bool):
+        now = proc_start(pid)
+        return now is not None and abs(now - start) <= START_SLACK
+    if isinstance(got.get("시작"), str) and got["시작"]:
+        # 옛 꼴(로캘 글자로 적은 시작 시각) — 글자를 견주지 않는다. pid 가 살아 있고 그 명령줄이 이 카드의 러너면 산 것.
+        cmd = _ps(pid, "command") or ""
+        return "runner.py" in cmd and os.path.basename(path)[:-len(".json")] in cmd
+    return False
+
+
+def write_mark(path, pid):
+    """표지 주인을 `pid` 로 쓴다(임시 파일 뒤 바꿔치기). 썼으면 True."""
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"pid": pid, "시작초": proc_start(pid), "때": dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}, f)
+        os.replace(tmp, path)
+    except OSError:
+        return False
+    return True
+
+
+def claim_mark(hdir, project, card_file, adopt=()):
+    """카드의 넘김 표지를 원자적으로 쥔다 — 쥐었으면 True. 산 프로세스의 표지가 있으면 False, 다만 그 주인 pid 가 `adopt` 에
+    있으면(배차가 이 러너 앞으로 만들어 둔 것) 이어받아 True. 죽은 프로세스의 표지는 치우고 다시 만든다. `hdir` 가 없으면 True."""
+    if not hdir:
+        return True
+    path = mark_path(hdir, project, card_file)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except OSError:
+        return False
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            if mark_live(path):
+                return (_read_mark(path) or {}).get("pid") in adopt
+            try:
+                os.remove(path)          # 죽은 프로세스가 남긴 표지 — 치우고 한 번 더
+            except OSError:
+                return False
+            continue
+        except OSError:
+            return False
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "시작초": proc_start(os.getpid()),
+                       "때": dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}, f)
+        return True
+    return False
+
+
+def drop_mark(hdir, project, card_file, pid=None):
+    """표지를 지운다. `pid`(하나 또는 여럿)를 주면 표지의 주인이 그 가운데 하나일 때만(남의 표지를 지우지 않게)."""
+    if not hdir:
+        return
+    path = mark_path(hdir, project, card_file)
+    owners = pid if isinstance(pid, (tuple, list, set, frozenset)) else (pid,)
+    if pid is not None and (_read_mark(path) or {}).get("pid") not in owners:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def live_marks(hdir, project):
+    """산 표지가 있는 카드 파일 이름 집합."""
+    if not hdir:
+        return set()
+    folder = os.path.dirname(mark_path(hdir, project, "x"))
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return set()
+    return {n[:-5] for n in names if n.endswith(".md.json") and mark_live(os.path.join(folder, n))}
 
 
 def _card_git(cwd, *args, env=None, timeout=None, input=None):
@@ -1892,6 +2102,49 @@ def gate_kind_07(probs):
     return "시나리오 시험" if all(p.startswith(SCENARIO_TEST_PREFIX) for p in probs) else "시험 증거"
 
 
+GATE07_HEAD = "07 관문"
+
+
+def gate_stop_07(probs, failed, base_also):
+    """07 관문이 한도에서 멈출 때 `(멈춘이유, 멈춘종류)` — 막힌 까닭을 한 이름으로 뭉개지 않는다.
+
+    `failed` 는 카드 탓으로 남은 기계 검사 실패, `base_also` 는 그것들이 모두 원격 기준 가지 최신 판에서도 명령 단위로
+    실패했는가다(시험 이름을 못 가려 카드 탓으로 센 것). 기계 검사 실패가 있으면 그것이 이긴다(`gate_kind_07` 과 같은 순서)."""
+    if failed:
+        cmd = failed[0]["cmd"]
+        if base_also:
+            return ("%s — 기준 가지에서도 실패하는 검사(시험 이름을 가르지 못해 카드 탓으로 셈): %s" % (GATE07_HEAD, cmd),
+                    "기존 시험 실패")
+        return "%s — 기계 검사 실패: %s" % (GATE07_HEAD, cmd), "기계 검사 실패"
+    evidence = [p for p in probs if not p.startswith(("기능맵:", SCENARIO_TEST_PREFIX))]
+    if evidence:
+        return "%s — 시험 먼저 쓴 증거 없음: %s" % (GATE07_HEAD, evidence[0].splitlines()[0]), "시험 증거 없음"
+    return "%s — %s" % (GATE07_HEAD, probs[0].splitlines()[0] if probs else "막힘"), "기타"
+
+
+def base_also_fails(root, project, failed, models_cfg):
+    """카드 탓으로 남은 기계 검사 실패가 모두 원격 기준 가지 최신 판에서도 명령 단위로 실패하는가 — 기록용이다.
+    판정에는 쓰지 않는다(명령 단위로는 카드가 더한 실패를 가리지 못한다). 시험 이름을 뽑은 실패가 하나라도 있으면 그것은
+    `split_base_failures` 가 이름 단위로 카드 탓이라고 가른 것이라 False. 원격·판을 못 읽으면 False."""
+    if not failed or any(failed_test_names(x.get("out", "")) for x in failed):
+        return False
+    try:
+        sha = start_point(root)
+        if not sha:
+            return False
+        split = classify_failures(project, sha, failed, models_cfg)
+    except (SystemExit, OSError):
+        return False
+    return not split["error"] and not split["card"]
+
+
+# 카드 머리말 `멈춘종류` 가 가질 수 있는 값 — 이 목록이 표준 정의다. 보드(`bin/board.py` 의 `_멈춤_처방`)는 러너를 가져오지
+# 못해 같은 이름을 다시 적고, 두 목록이 같은지는 시험(bin/test_stop_less.py)이 대조한다.
+STOP_KINDS = ("일시적 실패", "시간 초과", "병합 충돌", "기준 가지 실패", "기존 시험 실패", "기계 검사 실패",
+              "시험 증거 없음", "같은 지적 재발", "사람 결정", "범위 밖 파일 변경", "산출물 형식 오류", "기타")
+# 배차가 사람 요청 없이 실행마다 한 번 이어받는 종류(`bin/dispatch.py` `auto_resume`) — 다시 돌리면 풀릴 수 있는 것만.
+AUTO_RESUME_KINDS = ("일시적 실패", "시간 초과")
+
 # 멈춤 기록의 `detail` 앞머리 → 멈춘 종류 (ISSUE-wf-retro-records-2026-11-24). 앞머리는 멈춤 자리의 글 그대로다.
 STOP_KIND_RULES = (
     ("검증자가 기존 파일 수정", "범위 밖 파일 변경"),
@@ -1901,17 +2154,20 @@ STOP_KIND_RULES = (
     ("04 범위 통제 중단", "사람 결정"),
     ("사람 결정이 남은 뒤 07 이 다시 정할 것을 적었다", "사람 결정"),
     ("기준 가지에서도 실패하는 검사", "기준 가지 실패"),
+    ("같은 지적 재발", "같은 지적 재발"),
+    ("진동", "같은 지적 재발"),
+    ("충돌", "병합 충돌"),
 )
 
 
 def stop_kind(breaker):
-    """멈춤 기록 → 「일시적 실패」·「범위 밖 파일 변경」·「산출물 형식 오류」·「사람 결정」·「기준 가지 실패」·「기타」.
+    """멈춤 기록 → `STOP_KINDS` 가운데 하나.
     순서: 기록이 직접 실은 `stopKind` → `kind` → `detail` 앞머리. 어디에도 안 맞으면 「기타」."""
     b = breaker or {}
     if b.get("stopKind"):
         return b["stopKind"]
     if b.get("kind") == "timeout":
-        return "일시적 실패"
+        return "시간 초과"
     if b.get("kind") == "verdict-unreadable":
         return "산출물 형식 오류"
     detail = str(b.get("detail") or "")
@@ -4915,11 +5171,20 @@ def irreversible_check(actual, declared):
                      % (IRREVERSIBLE_HEAD, fmt(real), fmt(declared), fmt(undeclared), fmt(unused)))
 
 
-def merge_reasons(files, rounds, size, resumed, scenario=False):
+CONFLICT_REASON = "병합 충돌을 작업자가 풀었다"
+
+
+def merge_reasons(files, rounds, size, resumed, scenario=False, conflict_fixed=False, promotion=()):
     """기록 41 의 자동 병합 조건 가운데 못 채운 것을 까닭 문장으로 돌려준다.
     빈 목록이면 자동 병합 대상이다. 크기는 정확히 `S` 일 때만 채운 것이다.
-    시나리오 카드(`scenario`)는 반려·크기 까닭을 내지 않는다(SC-01 E-4)."""
+    시나리오 카드(`scenario`)는 반려·크기 까닭을 내지 않는다(SC-01 E-4).
+    `conflict_fixed`(10 충돌을 07 작업자가 풀어 코드가 바뀐 실행)와 `promotion`(`promotion_changes` 가 찾은 승격 근거 변경)은
+    시나리오 여부와 상관없이 까닭이다 — 사람이 PR 을 본다."""
     reasons = []
+    if conflict_fixed:
+        reasons.append(CONFLICT_REASON)
+    if promotion:
+        reasons.append("%s: %s" % (PROMOTION_REASON, ", ".join(promotion)))
     hit = [f for f in files if is_protected(f)]
     if hit:
         reasons.append("보호 경로를 건드렸다: %s" % ", ".join(hit))
@@ -4947,7 +5212,8 @@ def changed_files(project, base_sha, ref="HEAD"):
         rng = [base_sha, ref]
     else:
         rng = ["%s...%s" % (base_sha, ref)]
-    d = subprocess.run(["git", "diff", "--name-only", *rng, "--", ".", ":(exclude).workflow"],
+    # 한글 파일 이름을 따옴표·8진수로 감싸지 않게 한다 — 감싸면 `.md` 로 끝나지 않아 「문서만 바뀜」 판정이 빗나간다.
+    d = subprocess.run(["git", "-c", "core.quotepath=false", "diff", "--name-only", *rng, "--", ".", ":(exclude).workflow"],
                        cwd=project, capture_output=True, text=True)
     return d.stdout.splitlines()
 
@@ -5010,6 +5276,193 @@ def qa_skip_reason(project):
         if not f.endswith(".md") or f.startswith(guarded) or os.path.basename(f) == "SKILL.md":
             return None
     return "문서만 바뀜"
+
+
+TDD_EXEMPT = "문서만 바뀜"
+# 시험 증거 면제에서 문서로 치지 않는 것 — 에이전트·도구가 지시·설정·틀로 읽는 글이다. 폴더 이름은 경로 마디 그대로 본다.
+_NOT_DOC_NAMES = ("CLAUDE.md", "AGENTS.md", "SKILL.md")
+_NOT_DOC_DIRS = ("commands", "agents", "skills", "hooks", "templates")
+
+
+def _dirty_files(project):
+    """작업 트리에서 고쳤거나 추적되지 않은 파일(실행 폴더 밖). 못 읽으면 None."""
+    r = subprocess.run(["git", "-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall"],
+                       cwd=project, capture_output=True, text=True)
+    if r.returncode:
+        return None
+    out, parts = [], r.stdout.split("\0")
+    i = 0
+    while i < len(parts):
+        e = parts[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        if e[0] in "RC":            # 이름 바꿈은 옛 이름이 다음 칸에 온다 — 둘 다 넣는다
+            if i < len(parts) and parts[i]:
+                out.append(parts[i])
+            i += 1
+        out.append(e[3:])
+    return [f for f in out if f and not f.startswith(".workflow/")]
+
+
+def _is_plain_doc(f, own_card):
+    """시험 증거 면제에서 문서로 치는 파일인가 — 좁게 본다(모르면 문서가 아니다)."""
+    if not f.endswith(".md") or f.endswith(".template.md"):
+        return False
+    parts = f.split("/")
+    name, dirs = parts[-1], parts[:-1]
+    if name in _NOT_DOC_NAMES or name.startswith("_"):
+        return False
+    if any(d.startswith(".") for d in dirs):          # .claude/ · .github/ 등 도구가 읽는 자리
+        return False
+    if any(d in _NOT_DOC_DIRS or "template" in d for d in dirs):
+        return False
+    if f.startswith("docs/plan/"):
+        return False
+    if f.startswith("docs/backlog/") and f != own_card:
+        return False
+    if is_protected(f):
+        return False
+    return True
+
+
+def tdd_exempt_reason(project, own_card=None):
+    """07 의 시험 먼저 쓴 증거를 면제할 까닭 — 기준 가지 뒤 바뀐 파일과 작업 트리의 고친·새 파일이 모두 좁은 뜻의 문서일 때만
+    「문서만 바뀜」. 08 을 건너뛰는 `qa_skip_reason`(기록 45)보다 좁다: CLAUDE.md·AGENTS.md·SKILL.md, 점으로 시작하는 폴더,
+    commands·agents·skills·hooks·templates 폴더, 틀, docs/plan/, 이 카드 밖의 docs/backlog/, 보호 경로는 문서가 아니다.
+    `own_card` 는 저장소 안 이 카드 파일의 상대 경로(없으면 None). 목록을 못 얻으면 None(면제하지 않는다)."""
+    try:
+        d = subprocess.run(["git", "for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin"],
+                           cwd=project, capture_output=True, text=True)
+        base = base_branch(set(d.stdout.split())) if d.returncode == 0 else None
+        if not base:
+            return None
+        files = changed_files(project, "origin/" + base)
+        dirty = _dirty_files(project)
+    except OSError:
+        return None
+    if dirty is None:
+        return None
+    files = sorted(set(files) | set(dirty))
+    if not files or not all(_is_plain_doc(f, own_card) for f in files):
+        return None
+    return TDD_EXEMPT
+
+
+PROMOTION_REASON = "승격 근거를 바꿨다 — 사람이 본다"
+
+
+def _board_parsers():
+    """배차·보드가 승격을 판정할 때 쓰는 해석기 `(카드 상태, 시나리오 상태)` — 글을 받아 값을 돌려준다.
+    러너가 따로 해석하면 어긋난다(머리말을 닫지 않은 카드, 탭이 섞인 상태 줄) — 보드의 함수를 그대로 쓴다."""
+    import board as _b             # 러너와 같은 폴더(hq bin·플러그인 scripts)에 있다
+    import tempfile as _t
+
+    def card_state(text):
+        with _t.NamedTemporaryFile("w", suffix=".md", encoding="utf-8", delete=False) as fh:
+            fh.write(text)
+        try:
+            return _b.front_matter(fh.name).get("상태", "")
+        finally:
+            os.remove(fh.name)
+
+    def scenario_state(text, name):
+        m = _b._시나리오이름.match(name)
+        sc = _b._시나리오_빈것(m.group(1) if m else name, name)
+        _b._시나리오_풀기(sc, text.splitlines())
+        return sc["상태"]
+    return card_state, scenario_state
+
+
+def promotion_changes(project, base_sha, ref="HEAD", own_card=None):
+    """이 실행의 변경이 승격 근거를 바꿨는가 — 바꾼 자리 목록. ① 다른 카드의 머리말 `상태:` ② 시나리오 문서의 상태 칸
+    ③ 요소 표 종류 칸의 「끝」 표시. 상태는 배차·보드와 같은 해석기(`_board_parsers`)로 읽는다.
+    안전한 쪽 기본값: 새로 생긴 카드 파일·시나리오 문서, 읽지 못한 판은 바꾼 것으로 본다(사람이 본다)."""
+    hits = []
+    try:
+        card_state, scenario_state = _board_parsers()
+    except Exception:          # noqa: BLE001 — 해석기를 못 쓰면 승격 근거 파일을 바꾼 것으로 본다
+        card_state = scenario_state = None
+    for f in changed_files(project, base_sha, ref):
+        name = os.path.basename(f)
+        card = (f.startswith("docs/backlog/") and f.count("/") == 2 and f.endswith(".md")
+                and not name.startswith("_") and f != own_card)
+        plan = f.startswith("docs/plan/") and name.startswith("SC-") and f.endswith(".md")
+        if not (card or plan):
+            continue
+
+        def show(rev):
+            r = subprocess.run(["git", "show", "%s:%s" % (rev, f)], cwd=project, capture_output=True, text=True)
+            return r.stdout if r.returncode == 0 else None
+        old = show(base_sha) if base_sha else None
+        new = show(ref)
+        if new is None:
+            if old is not None:            # 지운 파일 — 승격 근거가 사라진 것이다
+                hits.append("%s 지움" % f)
+            continue
+        if old is None:
+            hits.append("%s 새 %s" % (f, "카드" if card else "시나리오"))
+            continue
+        if card_state is None:
+            hits.append("%s (읽지 못함)" % f)
+            continue
+        try:
+            if card:
+                if card_state(old) != card_state(new):
+                    hits.append("%s 상태" % f)
+                continue
+            if scenario_state(old, name) != scenario_state(new, name):
+                hits.append("%s 상태 칸" % f)
+            import planmap
+            ends = lambda t: {e["번호"] for e in planmap.scenario(t)["요소"] if e["끝"]}   # noqa: E731
+            if ends(old) != ends(new):
+                hits.append("%s 「끝」 표시" % f)
+        except Exception:      # noqa: BLE001 — 읽지 못하면 바꾼 것으로 본다
+            hits.append("%s (읽지 못함)" % f)
+    return hits
+
+
+NEW_CARD_STATE = "아이디어"
+
+
+def demote_branch_cards(project, base_sha, own_card=None):
+    """이 가지가 새로 더한 카드(`docs/backlog/*.md`, 이 카드 밖)의 머리말 `상태:` 가 아이디어가 아니면 아이디어로 되돌린다 —
+    작업자가 만든 카드가 병합으로 대기에 올라 사람 승격 없이 배차에 집히지 않게(회고 카드의 `demote_new_cards` 와 같은 규칙).
+    바꾼 파일 경로 목록. 머리말의 첫 `상태:` 줄만 바꾼다."""
+    try:
+        card_state = _board_parsers()[0]
+    except Exception:          # noqa: BLE001
+        card_state = None
+    changed = []
+    for f in changed_files(project, base_sha, "HEAD"):
+        name = os.path.basename(f)
+        if not (f.startswith("docs/backlog/") and f.count("/") == 2 and f.endswith(".md")
+                and not name.startswith("_") and f != own_card):
+            continue
+        if base_sha and subprocess.run(["git", "cat-file", "-e", "%s:%s" % (base_sha, f)], cwd=project,
+                                       capture_output=True).returncode == 0:
+            continue                       # 원래 있던 카드 — 상태 변경은 promotion_changes 가 까닭으로 낸다
+        path = os.path.join(project, f)
+        try:
+            with open(path, encoding="utf-8", newline="") as fh:
+                lines = fh.read().splitlines(True)
+        except (OSError, UnicodeDecodeError):
+            continue
+        if card_state and card_state("".join(lines)) in ("", NEW_CARD_STATE):
+            continue
+        if not lines or lines[0].strip() != "---":
+            continue
+        for i, line in enumerate(lines[1:], 1):
+            if line.strip() == "---":
+                break
+            k, sep, _ = line.partition(":")
+            if sep and k.strip() == "상태":
+                lines[i] = "상태: %s\n" % NEW_CARD_STATE
+                with open(path, "w", encoding="utf-8", newline="") as fh:
+                    fh.write("".join(lines))
+                changed.append(f)
+                break
+    return changed
 
 
 def merge_table(reasons, files, rounds, auto, stages=None, notes=None):
@@ -5189,7 +5642,9 @@ def ready_and_merge(project, issue_id, repush_lines, pr_opened, state, models):
     else:
         files = changed_files(project, "FETCH_HEAD", "HEAD")
         reasons = merge_reasons(files, state.get("rounds", []), backlog_get("크기"),
-                                bool(state.get("resumed")), scenario=scenario_of()[0])
+                                bool(state.get("resumed")), scenario=scenario_of()[0],
+                                conflict_fixed=bool(state.get("conflictFixedByWorker")),
+                                promotion=promotion_changes(project, "FETCH_HEAD", "HEAD", "docs/backlog/%s.md" % issue_id))
     reasons = reasons + human
     if not reasons:
         for wait in range(7):     # ponytail: 5초 × 6번 쉼. 벽시계를 읽지 않고 횟수로만 센다
@@ -5352,6 +5807,59 @@ def close_worktree(root, path):
 # (ISSUE-handoff-defects-2026-09-18). 가지가 이미 올라간 뒤의 결과(PR 못 엶 등)와
 # `local` 방식의 문장은 여기 없다 — 그 경우는 멈추지 않는다.
 HANDOFF_FAIL_PREFIXES = ("원격이 없다", "원격에 닿지 못했다", "가지를 올리지 못했다", ACCOUNT_FAIL, HEAD_MISMATCH)
+PM_AGAIN_CAP = 1         # 사람 결정이 남은 뒤 07 이 새 정할 것을 또 적을 때 PM 에게 다시 묻는 실행당 횟수 — 넘으면 지금처럼 멈춘다
+CONFLICT_FIX_CAP = 1     # 10 의 내용 충돌을 07 작업자에게 되돌려 풀게 하는 실행당 횟수 — 넘으면 지금처럼 사람에게
+CONFLICT_FIX_DOC = """# 10 병합 — 07 이 기준 가지와의 충돌을 풀 차례 ({n}/{cap})
+
+기준 가지: {base}
+해시: {sha}
+결과: conflict
+
+## 고칠 것
+
+이 가지를 기준 가지 판 `{sha}` 와 합치면 아래 파일이 충돌한다. 러너는 병합을 되돌려 두었다.
+
+{files}
+
+1. `git merge --no-ff {sha}` 로 합친다.
+2. 충돌한 곳마다 양쪽 변경을 모두 살려 푼다 — 기준 가지에 먼저 들어간 다른 카드의 변경을 지우지 않는다.
+3. 이 카드의 시험과 기계 검사가 통과하는지 돌려 보고 병합 커밋을 남긴다. 강제 옵션·되돌리기·이력 다시 쓰기는 하지 않는다.
+4. 양쪽을 함께 살릴 수 없으면(같은 동작을 서로 다르게 바꿨다) 풀지 말고 `07-changes.md` 「## 정할 것」에 적는다.
+
+러너는 고친 뒤 10 을 처음부터 다시 돌아 기준 가지를 다시 받아 합쳐 본다. 그래도 충돌하면 사람에게 넘긴다.
+"""
+
+
+def resolve_card_conflicts(project, files):
+    """진행 중인 병합의 충돌 파일 가운데 카드 머리말 기계 열쇠 줄만 다른 카드(`docs/backlog/*.md`)를 푼다 — 기준 가지 판 글에
+    이 가지의 기계 열쇠 값을 `_merge_keys`(배차 거울·카드 올리기와 같은 규칙)로 얹고 색인에 올린다. 남은 충돌 파일 목록.
+    본문·사람 열쇠가 다르거나, 판을 못 읽거나, 같은 열쇠를 양쪽이 다르게 고쳤으면 그 파일은 남긴다(사람·작업자 몫)."""
+    left = []
+    for f in files:
+        if not (f.startswith("docs/backlog/") and f.endswith(".md")):
+            left.append(f)
+            continue
+        side = {n: subprocess.run(["git", "show", ":%d:%s" % (n, f)], cwd=project, capture_output=True, text=True)
+                for n in (1, 2, 3)}
+        ours, theirs = side[2], side[3]
+        mine = _head_map(ours.stdout) if ours.returncode == 0 else None
+        remote = _head_map(theirs.stdout) if theirs.returncode == 0 else None
+        if mine is None or remote is None or card_without_keys(ours.stdout) != card_without_keys(theirs.stdout):
+            left.append(f)
+            continue
+        values, clash = _merge_keys(mine, remote, _head_map(side[1].stdout) if side[1].returncode == 0 else None)
+        if clash:
+            left.append(f)
+            continue
+        try:
+            with open(os.path.join(project, f), "w", encoding="utf-8") as fh:
+                fh.write(_apply_keys(theirs.stdout, values) if values else theirs.stdout)
+        except OSError:
+            left.append(f)
+            continue
+        if subprocess.run(["git", "add", "--", f], cwd=project, capture_output=True).returncode:
+            left.append(f)
+    return left
 
 
 def stage_handoff(project, wd, issue, issue_id, state, models, events, outp, config_dir):
@@ -5376,7 +5884,7 @@ def stage_handoff(project, wd, issue, issue_id, state, models, events, outp, con
             ev[k] = m[k]
     stoploop.append_event(events, ev)
 
-    def stop(reason, problems, code, title="사람이 볼 차례", detail=None, turn=None):
+    def stop(reason, problems, code, title="사람이 볼 차례", detail=None, turn=None, kind=None):
         """기존 인계 게이트 실패 흐름 — 병합·검사 실패와 가지를 못 올린 경우가
         함께 쓴다. `10-handoff.md` 를 남기지 않아야 이어받기가 10 을 건너뛰지
         않고 다시 병합·인계를 시도한다."""
@@ -5392,7 +5900,9 @@ def stage_handoff(project, wd, issue, issue_id, state, models, events, outp, con
         stoploop.append_event(events, {"stage": "10", "gate": "handoff", "problems": problems})
         state["stages"]["10"] = {"status": "failed", "reason": reason}
         state["breaker"] = {"kind": "dod-miss", "stage": "10", "detail": detail or problems[0],
-                            **({"stopKind": "일시적 실패"} if result == "remote-fail" else {})}
+                            **({"stopKind": kind} if kind else
+                               {"stopKind": "일시적 실패"} if result == "remote-fail" else
+                               {"stopKind": "병합 충돌"} if result == "conflict" else {})}
         fire(state, "BREAK", {}, events, **({"turn": turn} if turn else {}))
         save_state(statef, state)
         print("\n중단 — %s. %s (10-merge.md)." % (
@@ -5401,11 +5911,39 @@ def stage_handoff(project, wd, issue, issue_id, state, models, events, outp, con
 
     problems = []
     split = None
+    if result == "conflict" and m.get("files"):
+        left = resolve_card_conflicts(project, m["files"])
+        if not left and subprocess.run(["git", "commit", "--no-edit", "-q"], cwd=project,
+                                       capture_output=True).returncode == 0:
+            # 카드 머리말 기계 열쇠 줄만 맞물리지 않았다 — 기계 규칙(_merge_keys)으로 풀고 병합을 마쳤다.
+            stoploop.append_event(events, {"stage": "10", "merge": "card-keys-resolved", "files": m["files"]})
+            print("       · 카드 머리말 충돌을 기계 열쇠 규칙으로 풀었다: %s" % ", ".join(m["files"]))
+            result = "merged"
+        else:
+            m["files"] = left or m["files"]
     if result == "remote-fail":
         problems = m.get("lines") or ["원격을 읽지 못함"]
     elif result == "conflict":
         subprocess.run(["git", "merge", "--abort"], cwd=project, capture_output=True)
         problems = ["충돌: %s" % f for f in m.get("files", [])] + m.get("lines", [])
+        fixes = state.setdefault("counters", {}).get("conflictFix", 0)
+        if m.get("files") and fixes < CONFLICT_FIX_CAP:
+            # 내용 충돌 — 한 번은 07 작업자가 기준 가지를 합쳐 풀게 되돌린다. 그 뒤에도 남으면 지금처럼 사람에게.
+            state["counters"]["conflictFix"] = fixes + 1
+            for x in problems:
+                print("       ! %s" % x)
+            if os.path.exists(outp):
+                os.remove(outp)
+            with open(os.path.join(wd, "10-merge.md"), "w", encoding="utf-8") as f:
+                f.write(CONFLICT_FIX_DOC.format(base=m.get("base"), sha=m.get("sha"),
+                                                files="\n".join("- `%s`" % x for x in m["files"]),
+                                                n=fixes + 1, cap=CONFLICT_FIX_CAP))
+            stoploop.append_event(events, {"stage": "10", "gate": "handoff-conflict-fix",
+                                           "files": m["files"], "try": fixes + 1})
+            state["fix10"] = [{"kind": "merge-conflict", "where": x, "what": "기준 가지와 충돌"} for x in m["files"]]
+            print("\n10 기준 가지와 충돌 — 07 작성자가 합쳐 푼 뒤 10 을 다시 돈다 (%d/%d, 10-merge.md)."
+                  % (fixes + 1, CONFLICT_FIX_CAP))
+            return "07"
     elif result in ("merged", "up-to-date", "no-base"):
         failed = []
         if result != "no-base":
@@ -5472,10 +6010,19 @@ def stage_handoff(project, wd, issue, issue_id, state, models, events, outp, con
         else:
             row_added = True
 
+    demoted = demote_branch_cards(project, m.get("sha"), "docs/backlog/%s.md" % issue_id)
+    if demoted:
+        c = subprocess.run(["git", "commit", "-q", "-m", "10 인계: 이 가지가 더한 카드를 아이디어로 — 승격은 사람이 한다\n\n"
+                            "Loop-Issue: %s\nLoop-Stage: 10-demote" % issue_id, "--"] + demoted,
+                           cwd=project, capture_output=True, text=True)
+        print("       · 이 가지가 더한 카드를 아이디어로 되돌렸다: %s%s"
+              % (", ".join(demoted), "" if c.returncode == 0 else " (커밋 못 함)"))
     files = changed_files(project, m.get("sha"), branch)
     scenario, line = scenario_of()
     reasons = merge_reasons(files, state.get("rounds", []), backlog_get("크기"),
-                            bool(state.get("resumed")), scenario=scenario)
+                            bool(state.get("resumed")), scenario=scenario,
+                            conflict_fixed=bool(state.get("conflictFixedByWorker")),
+                            promotion=promotion_changes(project, m.get("sha"), branch, "docs/backlog/%s.md" % issue_id))
     human = human_items(wd)
     notes = [line] if line else []
     for fb in state.get("pluginFallbacks") or []:
@@ -5492,11 +6039,16 @@ def stage_handoff(project, wd, issue, issue_id, state, models, events, outp, con
         notes += [row, "반려 이력은 판정에 쓰지 않고 아래 표에 보이기만 한다"]
     if counted:
         reasons = reasons + ["%s: %d건" % (HUMAN_REASON, len(counted))]
+    decided = pm_decided(wd)
+    if decided or backlog_get("PM정함"):
+        # 카드에도 보인다 — 무엇을 정했는지는 PR 본문 절에 있고 카드에는 그 수와 자리만 싣는다.
+        backlog_set(PM정함=("%d건 — PR 본문 「%s」" % (len(decided), PM_DECIDED_HEAD)) if decided else "")
     with open(outp, "w", encoding="utf-8") as f:
         f.write(merge_table(reasons, files, state.get("rounds", []),
                             bool(models.get("_autoMerge")), state["stages"], notes=notes))
         f.write("## 사람 결정 미결\n\n%s\n\n"
                 % ("\n".join("- %s: %s" % x for x in human) if human else "없음"))
+        f.write(pm_decided_section(decided))
         f.write(flaky_section(state))
         f.write("# 인계\n\n스테이지 결과:\n")
         for k, v in state["stages"].items():
@@ -5510,7 +6062,9 @@ def stage_handoff(project, wd, issue, issue_id, state, models, events, outp, con
             f.write("\n- %s" % line)
 
     if lines and lines[0].startswith(HANDOFF_FAIL_PREFIXES):
-        return stop("가지를 올리지 못함", lines, 7)
+        # 원격에 닿지 못했거나 올리기가 일시 문구로 끝났다(같은 호출 3번 뒤) — 배차가 한 번 저절로 이어받는 「일시적 실패」.
+        transient = lines[0].startswith(("원격에 닿지 못했다", "가지를 올리지 못했다")) and is_transient("\n".join(lines))
+        return stop("가지를 올리지 못함", lines, 7, kind="일시적 실패" if transient else None)
 
     state["stages"]["10"] = {"status": "passed"}
     # 소각 뒤 `ready_and_merge` 가 읽는다. stages["10"] 은 기존 시험이 통째로 비교하므로 따로 둔다.
@@ -5567,6 +6121,18 @@ def device_name():
 
 
 def main(argv):
+    """러너 한 번. 이 러너가 쥔 넘김 표지는 정상·예외 종료 모두 여기서 지운다(자기 표지만)."""
+    global _held_mark
+    _held_mark = None
+    try:
+        return _main(argv)
+    finally:
+        if _held_mark:
+            drop_mark(HANDED_DIR, _held_mark[0], _held_mark[1], pid=os.getpid())
+            _held_mark = None
+
+
+def _main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("project")
     ap.add_argument("issue")
@@ -5585,6 +6151,16 @@ def main(argv):
 
     issue = os.path.abspath(os.path.expanduser(a.issue))
     issue_id = os.path.splitext(os.path.basename(issue))[0]
+    global _held_mark
+    if not a.dry_run and HANDED_DIR:
+        # 같은 카드의 러너가 둘 돌지 않게 — 배차가 이 러너 앞으로 만든 표지(주인이 부모 배차나 나)는 이어받는다.
+        card_file = os.path.basename(issue)
+        if not claim_mark(HANDED_DIR, root, card_file, adopt=(os.getpid(), os.getppid())):
+            print("시작하지 않는다 — 다른 러너가 이 카드를 돌고 있다 (넘김 표지 %s)"
+                  % mark_path(HANDED_DIR, root, card_file))
+            return 9
+        write_mark(mark_path(HANDED_DIR, root, card_file), os.getpid())
+        _held_mark = (root, card_file)
 
     # 여기서부터 project 는 이 이슈만의 작업 폴더다. 아래 전부가 이 값을 쓴다.
     project = root if a.dry_run else open_worktree(root, issue_id, a.resume)
@@ -5699,6 +6275,7 @@ def main(argv):
         fire(state, "PICK", {"can_pick": True}, events)
         device = device_name()
         backlog_set(멈춘이유="", **({"멈춘종류": ""} if backlog_get("멈춘종류") else {}),
+                    **({"PM정함": ""} if backlog_get("PM정함") else {}),
                     **({"돈기계": device} if device else {}))   # 시작은 PICK 전이가 찍는다
         mark = state.get("verifierTree") if a.resume else None
         if mark:
@@ -5806,7 +6383,8 @@ def main(argv):
     table_carry = []   # 05 표가 두 번째에도 걸렸을 때 그 목록 — 06 위임문에 붙인다(멈추지 않는다)
     scn_carry = []     # 07 시나리오 시험 확인이 두 번째에도 걸렸을 때 그 목록 — 08 위임문에 붙인다(멈추지 않는다)
     asked = set()      # 이번 실행에서 PM(07a)에게 이미 물은 정할 것 원문 — 같은 것은 두 번 묻지 않는다
-    human_left = False  # 이번 실행의 07a 답에 사람 결정 라벨이 있었는가 — 그 뒤 07 이 새 정할 것을 또 적으면 멈춘다
+    human_left = False  # 이번 실행의 07a 답에 사람 결정 라벨이 있었는가 — 그 뒤 07 이 새 정할 것을 또 적으면 PM 에게 한 번 더 묻는다
+    pm_again = 0        # 사람 결정이 남은 뒤 PM 에게 한 번 더 물은 횟수 — PM_AGAIN_CAP 을 넘으면 멈춘다
     mockup_cache = []  # 06 직전 캡처 결과 — 묶음 실행에서 02 시점과 06 시점이 같은 그림을 쓴다
 
     def mockup_extra():
@@ -5939,6 +6517,8 @@ def main(argv):
                     return 2
                 fire(state, "GATE_FAIL", {"gate_retry_available": True}, events)
                 tp = os.path.join(wd, "07-changes.md")
+                conflict_fix = any(f.get("kind") == "merge-conflict" for f in findings)
+                fix_base = head_commit(project)
                 fs, flog, fwhy, fspent = session("loop-worker", FIX_MSG.format(
                     num="10", review=os.path.join(wd, "10-merge.md"),
                     target=tp, issue=issue), project, "10", "10-fix", fix_of="07")
@@ -5951,10 +6531,20 @@ def main(argv):
                     fire(state, "BREAK", {}, events)
                     save_state(statef, state)
                     return 4
+                # 작업자가 바꿨는가 — 셋 가운데 하나라도: 커밋(병합 커밋 포함, 트리가 같아도 기준 가지와의 차이가 바뀐다)을 남겼다,
+                # 병합을 끝내지 않고 남겼다(아래 commit_stage 의 add·commit 이 대신 마친다), 산출물 커밋 뒤 실행 폴더 밖 파일이
+                # 달라졌다. 시작 지점을 모르면 바꾼 것으로 본다.
+                worker_moved = (not fix_base or head_commit(project) != fix_base
+                                or subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=project,
+                                                  capture_output=True).returncode == 0)
                 commit_stage(project, wd, "10-fix", issue_id, len(state["rounds"]) + 1, "loop-worker",
                              models.get("07") or models.get("loop-worker"), tp,
                              used=LAST_RESULT.get("model"),
                              effort=bump_effort(effort_of(models, "07", "loop-worker")))
+                if fix_base and not worker_moved:
+                    d_ = subprocess.run(["git", "diff", "--name-only", fix_base, "HEAD", "--", ".", ":(exclude).workflow"],
+                                        cwd=project, capture_output=True, text=True)
+                    worker_moved = d_.returncode != 0 or bool(d_.stdout.strip())
                 oscillated = record_round(state, "10", len(state["rounds"]) + 1, keys, tp, findings)
                 state["counters"]["reviewRounds"] = len(state["rounds"])
                 if oscillated:
@@ -5963,6 +6553,24 @@ def main(argv):
                     fire(state, "BREAK", {}, events)
                     save_state(statef, state)
                     return 2
+                if conflict_fix and worker_moved:
+                    # 작업자가 충돌을 풀어 코드가 바뀌었다 — 08·09 검증을 다시 거치고(10 만 다시 돌면 검증 없이 인계된다),
+                    # 자동 병합은 하지 않는다(merge_reasons 의 CONFLICT_REASON). 머리말 기계 열쇠만 푼 경우는 이 길이 아니다.
+                    state["conflictFixedByWorker"] = True
+                    for n_ in ("08", "09", "09r"):
+                        out_ = os.path.join(wd, [x[3] for x in order if x[0] == n_][0])
+                        if os.path.exists(out_):
+                            k_ = free_suffix(out_)
+                            os.rename(out_, "%s.r%d" % (out_, k_))
+                            if os.path.exists(verdict_path(wd, n_)):
+                                os.rename(verdict_path(wd, n_), "%s.r%d" % (verdict_path(wd, n_), k_))
+                        state["stages"].pop(n_, None)
+                    redo.update(("08", "09", "09r", "10"))
+                    stoploop.append_event(events, {"stage": "10", "notice": "conflict-fixed-rerun-from-08"})
+                    save_state(statef, state)
+                    idx = [x[0] for x in order].index("08")
+                    print("       · 작업자가 충돌을 풀어 코드가 바뀌었다 — 08 부터 다시 돈다")
+                    continue
                 save_state(statef, state)
                 idx -= 1                          # 10 을 처음부터 다시 돈다
                 continue
@@ -6245,15 +6853,32 @@ def main(argv):
 
             if not is_gate:
                 pending = [d for d in decision_items(wd) if d not in asked] if num == "07" else []
-                if pending and human_left:     # 사람 결정이 남았는데 07 이 또 새 정할 것을 적었다 — 헛돎
+                def human_stop(lost=()):
                     why = "사람 결정이 남은 뒤 07 이 다시 정할 것을 적었다"
+                    decisions = human_decisions(wd)
+                    have = {x["정할 것"] for x in decisions}
+                    decisions += [{"정할 것": k, "안": []} for k in lost if k not in have]   # PM 이 지운 사람 결정도 남긴다
                     state["stages"]["07"] = {"status": "failed", "reason": "사람 결정 뒤 되묻기"}
                     state["breaker"] = {"kind": "rounds-exhausted", "stage": "07", "detail": why,
-                                        "정할것": human_decisions(wd)}
+                                        "정할것": decisions}
                     fire(state, "BREAK", {}, events)
                     save_state(statef, state)
                     print("\n중단 — %s. 사람이 볼 차례다." % why)
                     return 2
+                last_round = False             # 이번 PM 답이 사람 결정 뒤에 한 번 더 묻는 것인가
+                if pending and human_left:
+                    if pm_again >= PM_AGAIN_CAP:   # 한 번 더 물은 뒤에도 또 적었다 — 헛돎
+                        return human_stop()
+                    # 사람 결정이 남은 뒤 07 이 또 새 정할 것을 적었다 — 멈추기 전에 PM 에게 한 번 더 묻는다.
+                    # PM 이 새 정할 것을 모두 근거를 대고 답하면 잇고, 하나라도 답하지 않으면 지금처럼 멈춘다.
+                    pm_again += 1
+                    last_round = True
+                    # 다시 묻기 전의 사람 결정을 상태 파일에 남긴다 — PM 이 파일을 새로 써도 사라지지 않게 뒤에서 대조한다.
+                    new_keys = {_decision_key(d) for d in pending}     # 이번에 새로 묻는 것은 아직 사람 결정이 아니다
+                    state["humanBeforeAgain"] = sorted(x["정할 것"] for x in human_decisions(wd) if x["정할 것"] not in new_keys)
+                    keep_human(wd, state["humanBeforeAgain"])      # 실행 폴더에도 — 인계·멈춤의 사람 결정이 이것을 읽는다
+                    save_state(statef, state)
+                    stoploop.append_event(events, {"stage": "07a", "notice": "pm-after-human", "try": pm_again})
                 if pending:                    # 07 작업자가 정할 것을 남겼다 — 게이트 전에 PM 이 답한다 (E-11)
                     asked.update(pending)
                     ap = os.path.join(wd, "07-answers.md")
@@ -6281,7 +6906,15 @@ def main(argv):
                     commit_stage(project, wd, "07a", issue_id, attempt, "loop-pm",
                                  models.get("loop-pm"), ap, cost=pspent, used=LAST_RESULT.get("model"),
                                  effort=effort_of(models, "07a", "loop-pm"))
-                    human_left = human_left or bool(_answered_decisions(wd, ("[사람 결정]", "[사람 몫]")))
+                    if last_round:
+                        still = (_answered_decisions(wd, ("[사람 결정]", "[사람 몫]", NO_REASON))
+                                 | {_decision_key(d) for d in decision_items(wd)})
+                        lost = [k for k in state.get("humanBeforeAgain") or [] if k not in still]
+                        if lost:               # PM 이 앞 사람 결정을 지우거나 [답함] 으로 바꿨다 — 사람 결정은 PM 이 다시 열지 않는다
+                            return human_stop(lost)
+                        if {_decision_key(d) for d in pending} - _answered_decisions(wd, ("[답함]",)):
+                            return human_stop()    # PM 도 근거를 대지 못했다 — 방향·범위·돈·외부 약속·되돌릴 수 없는 일은 사람 몫
+                    human_left = human_left or bool(_answered_decisions(wd, ("[사람 결정]", "[사람 몫]", NO_REASON)))
                     prompt += ("\n\n[PM 답] 07-answers.md 의 답대로 잇는다. "
                                "사람 결정으로 올라간 결정은 구현하지 않는다")
                     os.rename(outp, outp + ".r%d" % attempt)
@@ -6290,6 +6923,14 @@ def main(argv):
                     hints = ({"hints": models["_testPaths"]}
                              if "_testPaths" in models else {})
                     probs = tdd_evidence(project, wd, state.get("tddBase"), **hints)
+                    docs_only = tdd_exempt_reason(project, "docs/backlog/%s.md" % issue_id) if probs else None
+                    if docs_only:
+                        # 문서만 바뀐 카드 — 08 을 건너뛰는 판정(기록 45)을 그대로 써 시험 먼저 쓴 증거만 면제한다.
+                        # 기계 검사·기능맵·시나리오 시험 확인은 그대로 돈다.
+                        print("       · %s — 시험 먼저 쓴 증거를 요구하지 않는다" % docs_only)
+                        stoploop.append_event(events, {"stage": "07", "notice": "tdd-exempt",
+                                                       "why": docs_only, "waived": probs})
+                        probs = []
                     t0 = time.monotonic()
                     ok, failed = machine_checks(project, dict(models, _base=state.get("tddBase"), _full=True))
                     bsplit = None
@@ -6345,11 +6986,13 @@ def main(argv):
                             (p for p in probs if p.startswith("기계 검사 실패:")), probs[0])
                             if kind == "기계 검사 실패" else probs[0])
                         if stoploop.on_gate_fail(state["counters"], "07") == "break":
+                            card_failed = failed if not ok else []
+                            detail, skind = gate_stop_07(probs, card_failed, base_also_fails(
+                                root, project, card_failed, dict(models, _base=state.get("tddBase"))))
                             state["stages"][num] = {"status": "failed",
                                                     "reason": "TDD 증거 없음"}
-                            state["breaker"] = dict({"kind": "dod-miss", "stage": num,
-                                                     "detail": "TDD 증거 없음"},
-                                                    **({"stopKind": kind} if kind == "기계 검사 실패" else {}))
+                            state["breaker"] = {"kind": "dod-miss", "stage": num,
+                                                "detail": detail, "stopKind": skind}
                             fire(state, "BREAK", {}, events)
                             save_state(statef, state)
                             print("\n중단 — 07 테스트 주도 게이트. 사람이 볼 차례다.")
@@ -6619,4 +7262,5 @@ if __name__ == "__main__":
     MIRROR_DIR = os.path.expanduser("~/.stop-loop/dispatch-mirror")
     SIGNALS_DIR = os.path.expanduser("~/.stop-loop/signals")
     LIVE_DIR = os.path.expanduser("~/.stop-loop/live")
+    HANDED_DIR = os.path.expanduser("~/.stop-loop/handed")
     sys.exit(main(sys.argv[1:]))

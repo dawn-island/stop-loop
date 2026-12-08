@@ -31,6 +31,7 @@ sys.path.insert(0, HERE)
 import backlog  # noqa: E402
 import board  # noqa: E402
 import endreport  # noqa: E402
+import planmap  # noqa: E402
 import runner  # noqa: E402
 
 PROJECTS_YAML = os.path.join(os.path.dirname(HERE), "projects.yaml")
@@ -49,6 +50,11 @@ CONFIG_DIR = "~/.claude"                                                 # 설�
 MIRROR_PATHS = ("docs/backlog", "docs/plan", runner.CONFIG_NAME)
 LAUNCH_LABEL = "dawn-island.stop-loop.dispatch"
 WAIT_PR = "앞 카드 PR 병합 기다림"
+# 넘김 표지와 기기 단위 배차 잠금 — 가져오기만 해서는 꺼져 있다(시험이 진짜 ~/.stop-loop 를 건드리지 않게). 맨 아래 진입점이 켠다.
+HANDED_DIR = None        # `<프로젝트 경로 해시>/<카드 파일>.json` — 러너가 도는 동안 같은 카드를 다른 배차가 넘기지 않게
+LOCK_FILE = None         # 배차끼리(상주·한 번짜리) 카드를 고르고 넘기는 자리를 한 번에 하나만 지나게
+LOCK_WAIT = 120          # 잠금을 기다리는 최대 초 — 넘으면 그 프로젝트를 이번 바퀴에 쉰다
+LOCK_BUSY = "다른 배차가 잠금을 쥐고 있어 쉼"
 
 gh_token = runner.gh_token      # 시험이 바꿔 끼운다
 
@@ -103,8 +109,9 @@ def _mono():
 
 
 def auto_resume_candidate(head):
-    """보류이고 `멈춘종류` 가 일시적 실패이고 돈 기기가 이 기기인가. 머리말만 본다(`요청결과` 는 보지 않는다). 입력을 바꾸지 않는다."""
-    return (head.get("상태") == "보류" and head.get("멈춘종류") == "일시적 실패"
+    """보류이고 `멈춘종류` 가 다시 돌리면 풀릴 수 있는 종류(`runner.AUTO_RESUME_KINDS` — 일시적 실패·시간 초과)이고 돈 기기가 이 기기인가.
+    머리말만 본다(`요청결과` 는 보지 않는다). 입력을 바꾸지 않는다."""
+    return (head.get("상태") == "보류" and head.get("멈춘종류") in runner.AUTO_RESUME_KINDS
             and is_my_card(head.get("돈기계")))
 
 
@@ -122,6 +129,77 @@ def write_auto_mark(wd):
     except OSError:
         return False
     return True
+
+
+def _mark_path(project_path, card_file):
+    return runner.mark_path(HANDED_DIR, project_path, card_file)
+
+
+def claim(project_path, card_file):
+    """카드를 넘기기 직전에 넘김 표지를 원자적으로 만든다 — 만들었으면 True. 산 프로세스의 표지가 이미 있으면 False
+    (같은 배차 프로세스의 것이어도 — 배차는 이어받지 않는다). 표지 자리가 꺼져 있으면 늘 True. 규칙은 `runner.claim_mark`."""
+    return runner.claim_mark(HANDED_DIR, project_path, card_file)
+
+
+def mark_runner(project_path, card_file, pid):
+    """넘김 표지의 주인을 띄운 러너로 바꾼다 — 배차가 죽어도 러너가 도는 동안 표지가 산다."""
+    if HANDED_DIR:
+        runner.write_mark(_mark_path(project_path, card_file), pid)
+
+
+def release(project_path, card_file, pid=None):
+    """러너가 끝났거나 띄우지 못했을 때 넘김 표지를 지운다 — 주인이 그 러너(`pid`)나 이 배차일 때만.
+    그 사이 다른 러너가 같은 카드의 표지를 쥐었으면 지우지 않는다."""
+    runner.drop_mark(HANDED_DIR, project_path, card_file,
+                     pid=(os.getpid(),) if pid is None else (pid, os.getpid()))
+
+
+def marked(project_path):
+    """산 넘김 표지가 있는 카드 파일 이름 집합 — 다른 배차·손으로 띄운 러너가 넘겨 아직 도는 카드다."""
+    return runner.live_marks(HANDED_DIR, project_path)
+
+
+def spawn(project_path, card_file, args, env):
+    """표지를 쥔 카드의 러너를 띄우고 표지 주인을 러너로 바꾼다. 못 띄우면 표지를 지우고 예외를 그대로 낸다."""
+    try:
+        proc = subprocess.Popen(args, env=env)
+    except OSError:
+        release(project_path, card_file)
+        raise
+    mark_runner(project_path, card_file, proc.pid)
+    return proc
+
+
+class machine_lock:
+    """기기 단위 배차 잠금 — `with machine_lock() as ok:`. `LOCK_WAIT` 초 안에 못 쥐면 ok 가 False.
+    프로세스가 죽으면 운영체제가 풀어 낡은 잠금이 남지 않는다. 잠금 자리가 꺼져 있으면 늘 ok."""
+
+    def __enter__(self):
+        self.f = None
+        if not LOCK_FILE:
+            return True
+        import fcntl
+        try:
+            os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+            self.f = open(LOCK_FILE, "a")
+        except OSError:
+            return False
+        end = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError:
+                if time.monotonic() >= end:
+                    self.f.close()
+                    self.f = None
+                    return False
+                time.sleep(0.2)
+
+    def __exit__(self, *exc):
+        if self.f:
+            self.f.close()          # 닫으면 풀린다
+        return False
 
 
 HUMAN_ANSWERS = "사람의 답"
@@ -264,21 +342,43 @@ def _tokens(card):
     return [e.strip() for e in raw.split(",") if e.strip()]
 
 
+class Lists(dict):
+    """`lists` 의 값 — 시나리오 번호 → 「이어지는 이슈」 표의 카드 이름 집합 또는 None. `done` 은 시나리오 번호 → 카드 없이 사람이
+    「끝 YYYY-MM-DD」로 끝냈다고 적은 요소 번호 집합(`done_elements`)이다."""
+
+    def __init__(self, items=(), done=None):
+        super().__init__(items)
+        self.done = done or {}
+
+
+def _element_done(token, card, lists):
+    """카드가 하나도 없는 선행 요소를 사람이 시나리오 요소 표에 「끝 YYYY-MM-DD」로 끝냈다고 적었는가. 묶인 카드의 요소 항목만 본다."""
+    if not _bound(card) or token.startswith(CARD_PREFIX):
+        return False
+    sc, _, el = token.partition("/")
+    if not (sc and el and "/" not in el):
+        sc, el = card["시나리오"], token
+    return el in getattr(lists, "done", {}).get(sc, ())
+
+
 def _ready(card, cards, lists=None):
     """앞선 카드가 모두 완료인가. 항목을 읽는 법은 `_prereq_cards`.
 
     lists = {시나리오 번호: 「이어지는 이슈」 표의 카드 이름 집합 또는 None}. 표가 있으면 표 밖 카드(회고 카드)는 선행을 막지 않는다.
+    가리키는 카드가 없는 요소는 사람이 끝냈다고 적었을 때(`Lists.done`)만 끝난 것으로 본다 — 표시가 없으면 지금처럼 기다린다.
     """
     for token in _tokens(card):
         same = _prereq_cards(token, card, cards, lists)
+        if not same and _element_done(token, card, lists):
+            continue
         if not same or any(c["상태"] != "완료" for c in same):
             return False
     return True
 
 
 def missing_prereqs(card, cards, lists=None):
-    """`선행:` 항목 가운데 가리키는 카드가 하나도 없는 것(원문). 카드가 있기만 하면(완료가 아니어도) 없는 것이 아니다."""
-    return [t for t in _tokens(card) if not _prereq_cards(t, card, cards, lists)]
+    """`선행:` 항목 가운데 가리키는 카드가 하나도 없고 사람이 끝냈다고 적지도 않은 것(원문). 카드가 있기만 하면(완료가 아니어도) 없는 것이 아니다."""
+    return [t for t in _tokens(card) if not _prereq_cards(t, card, cards, lists) and not _element_done(t, card, lists)]
 
 
 def prereq_notes(name, cards, lists=None):
@@ -448,7 +548,8 @@ def judge(scenario, cards, board_cards):
             why.append("앞선 관계가 고리를 이룸: " + ", ".join(sorted(loop)))
     if why:
         return why, []
-    return why, [c for c in mine if c["상태"] == "아이디어" and _ready(c, cards, {no: scenario.get("이슈")})]
+    return why, [c for c in mine if c["상태"] == "아이디어"
+                 and _ready(c, cards, Lists({no: scenario.get("이슈")}, scenario.get("끝난요소")))]
 
 
 def approved_path(project):
@@ -532,17 +633,19 @@ def promote(project, name=None, src=None, blocked=None):
             _save_approved(project, {no: v for no, v in memory.items() if no not in stale})
     mark = os.path.join(project, "docs", "plan")
     lines = []
+    ended = done_elements(plan)
     for sc in board.read_scenarios(plan):
         no = sc["번호"]
         sc = dict(sc, 상태=states.get(no, sc["상태"]))
         if sc["오류"] or sc["상태"] not in ("확정", "구현 중"):
             continue
         try:
-            sc = dict(sc, 이슈=listed(plan, sc))
+            sc = dict(sc, 이슈=listed(plan, sc), 끝난요소=ended)
         except OSError:                  # 목록을 못 읽으면 회고 카드가 오르는 쪽으로 넘어지지 않게 건너뛴다
             continue
         if sc["상태"] == "구현 중":
-            lift = [c for c in _mine(sc, cards) if c["상태"] == "아이디어" and _ready(c, cards, {no: sc["이슈"]})]
+            lift = [c for c in _mine(sc, cards) if c["상태"] == "아이디어"
+                    and _ready(c, cards, Lists({no: sc["이슈"]}, sc["끝난요소"]))]
             why = []
         else:
             why, lift = judge(sc, cards, bcards)
@@ -576,10 +679,27 @@ def held(project, src=None):
     return {no for no, st in scenario_states(project, src).items() if st != "구현 중"}
 
 
-def lists(project):
-    """시나리오 번호 → 「이어지는 이슈」 표의 카드 이름 집합(`listed`). 못 읽으면 None — 선행을 거르지 않는다."""
-    plan = os.path.join(project, "docs", "plan")
+def done_elements(plan_dir):
+    """시나리오 번호 → 요소 표의 종류 칸 끝에 「끝 YYYY-MM-DD」가 적힌 카드 아닌 요소(사람·외부 대기·다른 곳의 카드·카드 아님) 번호 집합(`planmap.scenario` 의 `"끝"`).
+    못 읽는 시나리오는 빠진다 — 끝난 요소가 없는 쪽(기다리는 쪽)이다."""
     out = {}
+    for s in board.read_scenarios(plan_dir):
+        try:
+            with open(os.path.join(plan_dir, s["file"]), encoding="utf-8") as f:
+                got = planmap.scenario(f.read())
+        except (OSError, UnicodeDecodeError):
+            continue
+        done = {e["번호"] for e in got["요소"] if e["끝"] and e["종류"] != "카드"}     # 카드 요소는 그 카드의 상태로만 본다
+        if done:
+            out[s["번호"]] = done
+    return out
+
+
+def lists(project):
+    """시나리오 번호 → 「이어지는 이슈」 표의 카드 이름 집합(`listed`). 못 읽으면 None — 선행을 거르지 않는다.
+    돌려주는 `Lists` 의 `done` 에 사람이 끝냈다고 적은 카드 없는 요소(`done_elements`)를 싣는다."""
+    plan = os.path.join(project, "docs", "plan")
+    out = Lists(done=done_elements(plan))
     for s in board.read_scenarios(plan):
         try:
             out[s["번호"]] = listed(plan, s)
@@ -1075,6 +1195,7 @@ class _Resident:
         self.srcs = {}
         self.blocked = {}        # 프로젝트 이름 → 이 바퀴에 집기·승격·이어받기·요청에서 뺄 카드 파일 이름(`blocked_cards`)
         self.seen = {}           # 자동 이어받기 후보 카드 열쇠 → 처음 본 때(`_mono`) — 메모리에만 둔다
+        self.marked = {}         # 프로젝트 이름 → 산 넘김 표지가 있는 카드 파일 이름(`marked`) — 잠금 안에서 바퀴마다 다시 읽는다
         self.wheel, self.stop, self.drift = 0, False, ""
         self.cap = max_parallel()
 
@@ -1097,10 +1218,13 @@ class _Resident:
             if proc.poll() is None:
                 continue
             del self.running[key]
+            release(self.paths[name], card["file"], proc.pid)
             if board.front_matter(card["path"]).get("상태", "") != "대기":
                 self.handed.discard(key)
-            backlog.tidy(self.paths[name], 실행=True, src=self.srcs.get(name))     # 병합된 카드를 완료로, 끝 보고 방아쇠
-            endreport.auto(self.paths[name], src=self.srcs.get(name))
+            with machine_lock() as ok:       # 거울·카드를 쓰는 자리 — 못 쥐면 다음 바퀴의 `visit` 가 정리한다
+                if ok:
+                    backlog.tidy(self.paths[name], 실행=True, src=self.srcs.get(name))     # 병합된 카드를 완료로, 끝 보고 방아쇠
+                    endreport.auto(self.paths[name], src=self.srcs.get(name))
 
     def visit(self, name, path, device):
         if name in self.dead:
@@ -1109,7 +1233,8 @@ class _Resident:
                 self.skipped[name] = "계정 토큰 없음"
                 return
             self.dead.discard(name)
-        src, whys, live, self.blocked[name] = source(path, keep={f for n, f in self.running if n == name})
+        src, whys, live, self.blocked[name] = source(path, keep={f for n, f in self.running if n == name} | marked(path))
+        self.marked[name] = marked(path)
         for why in whys:
             self.skipped[name] = why
         self.srcs[name] = src
@@ -1141,7 +1266,7 @@ class _Resident:
             if not (fname.endswith(".md") and os.path.isfile(card_path)):
                 continue
             key = (name, fname)
-            if key in self.running:
+            if key in self.running or fname in self.marked.get(name, ()):
                 continue
             head = board.front_matter(card_path)
             if fname in self.blocked.get(name, ()) or not auto_resume_candidate(head):
@@ -1161,7 +1286,10 @@ class _Resident:
                 self.dead.add(name)
                 self.skipped[name] = "계정 토큰 없음"
                 break
+            if not claim(path, fname):
+                continue                       # 다른 배차가 넘겨 도는 카드다
             if not write_auto_mark(wd):
+                release(path, fname)
                 print("자동 이어받기 안 함 — %s/%s: 표지를 쓰지 못함" % (name, fname))
                 continue
             try:
@@ -1172,7 +1300,7 @@ class _Resident:
             if not (isinstance(number, str) and number) or number.startswith("자동:"):
                 number = None                  # 사람 요청 번호만 그대로 둔다 — 지난 자동 번호는 이번 실행 것으로 바꾼다
             row = {"번호": number or "자동:%s" % os.path.basename(wd.rstrip("/")), "종류": "자동 이어받기", "결과": "이어받음",
-                   "까닭": "일시적 실패로 멈춘 뒤 10분 기다려 배차가 스스로 이어받음",
+                   "까닭": "%s로 멈춘 뒤 10분 기다려 배차가 스스로 이어받음" % head.get("멈춘종류"),
                    "때": dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}
             if not _set_head(card_path, 요청결과=json.dumps(row, ensure_ascii=False)):
                 print("자동 이어받기 보임칸을 쓰지 못함 — %s/%s" % (name, fname))
@@ -1180,7 +1308,7 @@ class _Resident:
             self.seen.pop(key, None)
             self.handed.add(key)
             env = dict(os.environ, STOP_LOOP_DEVICE=this_machine())
-            self.running[key] = (name, subprocess.Popen([sys.executable, RUNNER, path, card_path, "--resume"], env=env),
+            self.running[key] = (name, spawn(path, fname, [sys.executable, RUNNER, path, card_path, "--resume"], env),
                                  {"file": fname, "path": card_path})
         for key in [k for k in self.seen if k[0] == name and k not in live]:
             del self.seen[key]
@@ -1224,7 +1352,7 @@ class _Resident:
             if card_file in self.blocked.get(name, ()) or not is_my_card(head.get("돈기계")):
                 continue
             key = (name, card_file)
-            if key in self.running or len(self.running) >= self.cap:
+            if key in self.running or card_file in self.marked.get(name, ()) or len(self.running) >= self.cap:
                 continue
 
             def result(결과, 까닭="", **more):
@@ -1236,8 +1364,8 @@ class _Resident:
                     why = "카드가 검토가 아님(지금 %s)" % (head.get("상태") or "모름")
             elif head.get("상태") != "보류":
                 why = "카드가 보류가 아님(지금 %s)" % (head.get("상태") or "모름")
-            elif kind == "이어받기" and head.get("멈춘종류") != "일시적 실패":
-                why = "멈춘종류가 일시적 실패가 아님(%s)" % (head.get("멈춘종류") or "없음")
+            elif kind == "이어받기" and head.get("멈춘종류") not in runner.AUTO_RESUME_KINDS:
+                why = "멈춘종류가 일시적 실패가 아님(시간 초과도 아님, 지금 %s)" % (head.get("멈춘종류") or "없음")
             if why:
                 result("못 받음", why)
                 continue
@@ -1276,13 +1404,16 @@ class _Resident:
                 self.dead.add(name)
                 self.skipped[name] = "계정 토큰 없음"
                 return
+            if not claim(path, card_file):
+                continue                       # 다른 배차가 넘겨 도는 카드다 — 쓰지 않고 다음 바퀴에 다시 본다
             if not result("이어받음"):
+                release(path, card_file)
                 print("요청 안 받음 — %s/%s: 요청 결과를 쓰지 못함" % (name, card_file))
                 continue
             print("요청 받음 — %s/%s: %s" % (name, card_file, kind))
             self.handed.add(key)
             env = dict(os.environ, STOP_LOOP_DEVICE=this_machine())
-            self.running[key] = (name, subprocess.Popen([sys.executable, RUNNER, path, card_path, "--resume"], env=env),
+            self.running[key] = (name, spawn(path, card_file, [sys.executable, RUNNER, path, card_path, "--resume"], env),
                                  {"file": card_file, "path": card_path})
 
     def take(self, name, path, src, device):
@@ -1290,6 +1421,7 @@ class _Resident:
         cards, why = read_cards(src)
         at = lambda keys: _at(src, name, keys)        # noqa: E731
         blocked = _at(src, name, {(name, f) for f in self.blocked.get(name, ())})
+        others = {(name, f) for f in self.marked.get(name, ())} - set(self.running)   # 다른 배차가 넘겨 도는 카드
         for c in cards:
             if _key(name, c) in self.handed and _key(name, c) not in self.running and c["상태"] != "대기":
                 self.handed.discard(_key(name, c))
@@ -1298,16 +1430,17 @@ class _Resident:
             opened = set()
             if any(c["상태"] == "검토" for c in cards):
                 opened, pr_why = open_prs(path, cards, _project_env(path))
-            card, why = pick_next(cards, at(self.handed | self.skipwheel) | blocked, at(self.running), held(path, src), lists(src),
+            card, why = pick_next(cards, at(self.handed | self.skipwheel | others) | blocked, at(set(self.running) | others),
+                                  held(path, src), lists(src),
                                   device=device, opened=opened, shared=shared_files(src))
             if why == WAIT_PR and pr_why:
                 why = next(iter(pr_why.values()))
         again = False
         if card is None and not (why and why not in (None, "진행 카드 있어 건너뜀", OTHER_DEVICE, WAIT_PR)):
             head = _head(src)
-            probe = at(self.handed | {k for k, h in self.probed.items() if h == head}) | blocked
+            probe = at(self.handed | others | {k for k, h in self.probed.items() if h == head}) | blocked
             before = set(probe)
-            card = pick_rehandoff(path, cards, probe, at(self.running), device=device)
+            card = pick_rehandoff(path, cards, probe, at(set(self.running) | others), device=device)
             self.probed.update({(name, os.path.basename(p)): head for p in probe - before})
             again = card is not None
             if again:
@@ -1328,9 +1461,13 @@ class _Resident:
             self.dead.add(name)
             self.skipped[name] = "계정 토큰 없음"
             return False
+        if not claim(path, card["file"]):
+            self.skipwheel.add(key)        # 다른 배차가 넘겨 도는 카드다 — 띄우지 않는다
+            return True
         if again:
             n = _count(card) + 1
             if not _set_head(card["path"], 재인계=n):
+                release(path, card["file"])
                 print("재인계 안 함 — %s/%s: 재인계 횟수를 쓰지 못함" % (name, card["file"]))
                 self.skipwheel.add(key)
                 return True
@@ -1338,7 +1475,7 @@ class _Resident:
         self.handed.add(key)
         args = [sys.executable, RUNNER, path, card["path"]] + (["--resume"] if again else [])
         env = dict(os.environ, STOP_LOOP_DEVICE=this_machine() or device)
-        self.running[key] = (name, subprocess.Popen(args, env=env), card)
+        self.running[key] = (name, spawn(path, card["file"], args, env), card)
         return True
 
     def run(self, wheels):
@@ -1362,7 +1499,11 @@ class _Resident:
                 self.paths.update(dict(projects))
                 for name, path in projects:
                     try:
-                        self.visit(name, path, devices.get(name, ""))
+                        with machine_lock() as ok:
+                            if ok:
+                                self.visit(name, path, devices.get(name, ""))
+                            else:
+                                self.skipped[name] = LOCK_BUSY
                     except Exception as e:        # noqa: BLE001 — 한 프로젝트의 탈이 상주를 죽이지 않는다
                         self.skipped[name] = "오류: %s" % e
                     self.write()
@@ -1419,72 +1560,91 @@ def main(argv=None, wheels=None):
     paths = dict(projects)
     srcs = {}            # 프로젝트 이름 → (`source` 의 자리, 일해도 되는가) — 처음과 그 프로젝트의 러너가 끝날 때마다 다시 정한다
     cap = max_parallel()   # 배차가 시작할 때 한 번 읽는다(경고도 한 번)
+
+    def _one(name, path):
+        """프로젝트 하나를 보고 카드를 하나 넘긴다 — 기기 단위 잠금 안에서 부른다."""
+        nonlocal handed
+        others = marked(path)                         # 다른 배차가 넘겨 도는 카드(넘김 표지)
+        if name not in srcs:
+            src, whys, live, blocked = source(path, keep={f for n, f in running if n == name} | others)
+            srcs[name] = (src, live, blocked)
+            if whys:
+                skipped[name] = " · ".join(whys)
+        src, live, blocked = srcs[name]
+        barred = _at(src, name, {(name, f) for f in blocked})
+        if not live:
+            return
+        at = lambda keys: _at(src, name, keys)    # noqa: E731
+        others = {(name, f) for f in others} - set(running)
+        for line in promote(path, name, src, blocked):
+            if line not in shown:
+                shown.add(line)
+                print(line)
+        cards, why = read_cards(src)
+        card = None
+        if not why:
+            for line in prereq_notes(name, cards, lists(src)):
+                if line not in shown:
+                    shown.add(line)
+                    print(line)
+            card, why = pick_next(cards, at(handed | others) | barred, at(set(running) | others), held(path, src), lists(src),
+                                  device=devices.get(name, ""), shared=shared_files(src))
+        again = False
+        if card is None and not (why and why not in (None, "진행 카드 있어 건너뜀", OTHER_DEVICE, WAIT_PR)):
+            probe = at(handed | others) | barred
+            card = pick_rehandoff(path, cards, probe, at(set(running) | others), device=devices.get(name, ""))
+            handed |= {(name, os.path.basename(p)) for p in probe - barred}
+            again = card is not None
+            if again:
+                why = None
+        if why:
+            skipped[name] = why
+            return
+        skipped.pop(name, None)
+        if card is None:
+            return
+        if not check_account(path, card["path"]):
+            dead.add(name)
+            skipped[name] = "계정 토큰 없음"
+            return
+        if not claim(path, card["file"]):
+            handed.add(_key(name, card))  # 다른 배차가 넘겨 도는 카드다 — 이번 배차는 다시 보지 않는다
+            return
+        if again:
+            n = _count(card) + 1     # 띄우기 전에 올린다 — 못 쓰면 상한이 안 먹으므로 띄우지 않는다
+            if not _set_head(card["path"], 재인계=n):
+                release(path, card["file"])
+                print("재인계 안 함 — %s/%s: 재인계 횟수를 쓰지 못함" % (name, card["file"]))
+                return
+            print("재인계 — %s/%s: 기준 가지가 고쳐짐, %d회째" % (name, card["file"], n))
+        handed.add(_key(name, card))
+        args = [sys.executable, RUNNER, path, card["path"]] + (["--resume"] if again else [])
+        env = dict(os.environ, STOP_LOOP_DEVICE=this_machine() or devices.get(name, ""))     # 러너가 머리말에 돈 기계로 쓴다
+        running[_key(name, card)] = (name, spawn(path, card["file"], args, env), card)
+
     while True:
         for key, (name, proc, card) in list(running.items()):
             rc = proc.poll()
             if rc is not None:
                 del running[key]
+                release(paths[name], card["file"], proc.pid)
                 status = board.front_matter(card["path"]).get("상태", "")
                 results.append((name, card["file"], status, rc))
                 src = srcs.pop(name, (None,))[0]
-                backlog.tidy(paths[name], 실행=True, src=src)     # 병합된 카드를 완료로, 끝 보고 방아쇠(E-2 F-6)
-                endreport.auto(paths[name], src=src)
+                with machine_lock() as ok:   # 거울·카드를 쓰는 자리 — 못 쥐면 상주 배차가 다음 바퀴에 정리한다
+                    if ok:
+                        backlog.tidy(paths[name], 실행=True, src=src)     # 병합된 카드를 완료로, 끝 보고 방아쇠(E-2 F-6)
+                        endreport.auto(paths[name], src=src)
         for name, path in projects:
             if len(running) >= cap:
                 break
             if name in dead:
                 continue
-            if name not in srcs:
-                src, whys, live, blocked = source(path, keep={f for n, f in running if n == name})
-                srcs[name] = (src, live, blocked)
-                if whys:
-                    skipped[name] = " · ".join(whys)
-            src, live, blocked = srcs[name]
-            barred = _at(src, name, {(name, f) for f in blocked})
-            if not live:
-                continue
-            at = lambda keys: _at(src, name, keys)    # noqa: E731
-            for line in promote(path, name, src, blocked):
-                if line not in shown:
-                    shown.add(line)
-                    print(line)
-            cards, why = read_cards(src)
-            card = None
-            if not why:
-                for line in prereq_notes(name, cards, lists(src)):
-                    if line not in shown:
-                        shown.add(line)
-                        print(line)
-                card, why = pick_next(cards, at(handed) | barred, at(running), held(path, src), lists(src),
-                                      device=devices.get(name, ""), shared=shared_files(src))
-            again = False
-            if card is None and not (why and why not in (None, "진행 카드 있어 건너뜀", OTHER_DEVICE, WAIT_PR)):
-                probe = at(handed) | barred
-                card = pick_rehandoff(path, cards, probe, at(running), device=devices.get(name, ""))
-                handed |= {(name, os.path.basename(p)) for p in probe - barred}
-                again = card is not None
-                if again:
-                    why = None
-            if why:
-                skipped[name] = why
-                continue
-            skipped.pop(name, None)
-            if card is None:
-                continue
-            if not check_account(path, card["path"]):
-                dead.add(name)
-                skipped[name] = "계정 토큰 없음"
-                continue
-            if again:
-                n = _count(card) + 1     # 띄우기 전에 올린다 — 못 쓰면 상한이 안 먹으므로 띄우지 않는다
-                if not _set_head(card["path"], 재인계=n):
-                    print("재인계 안 함 — %s/%s: 재인계 횟수를 쓰지 못함" % (name, card["file"]))
+            with machine_lock() as ok:
+                if not ok:
+                    skipped[name] = LOCK_BUSY
                     continue
-                print("재인계 — %s/%s: 기준 가지가 고쳐짐, %d회째" % (name, card["file"], n))
-            handed.add(_key(name, card))
-            args = [sys.executable, RUNNER, path, card["path"]] + (["--resume"] if again else [])
-            env = dict(os.environ, STOP_LOOP_DEVICE=this_machine() or devices.get(name, ""))     # 러너가 머리말에 돈 기계로 쓴다
-            running[_key(name, card)] = (name, subprocess.Popen(args, env=env), card)
+                _one(name, path)
         if not running:
             break
         time.sleep(POLL)
@@ -1495,4 +1655,6 @@ def main(argv=None, wheels=None):
 if __name__ == "__main__":
     runner.CARD_PUSH_DIR = os.path.expanduser("~/.stop-loop/card-push")   # 명령으로 띄울 때만 켠다
     runner.MIRROR_DIR = os.path.expanduser("~/.stop-loop/dispatch-mirror")
+    HANDED_DIR = runner.HANDED_DIR = os.path.expanduser("~/.stop-loop/handed")
+    LOCK_FILE = os.path.expanduser("~/.stop-loop/dispatch.lock")
     sys.exit(main(sys.argv[1:]))

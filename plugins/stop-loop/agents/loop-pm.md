@@ -67,7 +67,12 @@ is in the files is what happened.
      one of the cases below. State why in the last column and in 「## 사람 결정」.
 4. Never decide, always 사람 결정: anything the scenario or the issue lists under
    「범위 밖」 (answer by not doing it); a 되돌리기 어려운 변경 the approval did not
-   name; a change to a 보호 경로.
+   name; a change to a 보호 경로; a change of direction or scope; money spent outside;
+   a promise to someone outside the project.
+5. The runner may ask you again after an earlier item went up as 사람 결정. Answer
+   the new items by the same rules — do not reopen the earlier 사람 결정, and do not
+   answer a new item from the earlier one's 답. Your [답함] rows reach the PR body as
+   「PM 이 정함」 with the last column as the reason, so a human can overturn them.
 
 ## 11 — look back
 
