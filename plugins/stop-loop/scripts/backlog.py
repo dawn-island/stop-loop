@@ -82,7 +82,7 @@ def set_status(path, value, notes=None):
         return False
     with open(path, "w", encoding="utf-8") as f:
         f.writelines(lines)
-    pushed = runner.card_push(path)   # 고침을 원격 기준 가지에 올린다 — 실패해도 여기서 멈추지 않는다
+    pushed = runner.card_push(path, {"상태"})   # 상태만 원격 기준 가지에 올린다 — 실패해도 여기서 멈추지 않는다
     if notes is not None:
         if pushed is not None and pushed.get("결과") in ("밀림", "거부"):
             notes.append("%s%s" % (NOT_PUSHED, pushed.get("까닭") or "까닭 없음"))
@@ -126,10 +126,10 @@ def _폴더_지우기(project, issue_id, worktree, 실행):
     return True, None
 
 
-def tidy(project, 실행=False):
+def tidy(project, 실행=False, src=None):
     """검토·완료 상태의 카드 가운데 병합된 것의 작업 폴더·가지를 치우고, 검토는 완료로 옮긴다.
-    한 일과 못 지운 것을 줄 목록으로 돌려준다."""
-    backlog = os.path.join(project, "docs", "backlog")
+    카드는 `src`(배차의 `source` 자리, 없으면 `project`)에서 읽고 쓴다. 한 일과 못 지운 것을 줄 목록으로 돌려준다."""
+    backlog = os.path.join(src or project, "docs", "backlog")
     base = base_branch(project)
     if not os.path.isdir(backlog):
         return ["작업목록 폴더가 없다: %s" % backlog]

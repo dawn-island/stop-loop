@@ -1251,8 +1251,10 @@ def minutes_since(stamp):
     return max(0, int((dt.datetime.now() - began).total_seconds() // 60))
 
 
-def backlog_set(**fields):
+def backlog_set(_push_keys=None, **fields):
     """작업 파일 머리말의 열쇠를 고친다. 머리말이 없으면 아무것도 하지 않는다.
+    `_push_keys` 를 주면 원격에는 그 열쇠(와 `갱신`)만 올린다(`card_push` 의 `keys`) — 배차처럼 열쇠 하나만 고치는 쪽이
+    이 파일의 다른 열쇠 값을 함께 실어 원격을 덮지 않게. 없으면 모든 기계 열쇠다(러너 — 앞서 못 올린 값도 함께 올린다).
 
     작업목록이 없는 저장소(옛 `issues/` 나 임시 파일)에서도 러너가 그대로 돌게
     조용히 넘어간다 — 상태 표시가 실행을 막을 이유가 없다.
@@ -1282,7 +1284,7 @@ def backlog_set(**fields):
     with open(tmp, "w", encoding="utf-8") as f:
         f.writelines([lines[0]] + head + lines[end:])
     os.replace(tmp, _backlog_path)
-    card_push(_backlog_path)       # 머리말 고침을 원격 기준 가지에 올린다 — 실패해도 여기서 멈추지 않는다
+    card_push(_backlog_path, None if _push_keys is None else set(_push_keys) | {"갱신"})   # 원격 기준 가지에 올린다 — 실패해도 여기서 멈추지 않는다
     return True
 
 
@@ -1291,6 +1293,9 @@ def backlog_set(**fields):
 CARD_KEYS = ("상태", "단계", "시작", "누적", "멈춘이유", "멈춘종류", "차례", "갱신", "재인계", "돈기계", "정할것", "요청결과")
 # 저장소 밖 결과 폴더. 가져오기만 해서는 꺼져 있다 — 맨 아래 진입점 블록이 명령으로 띄울 때만 켠다.
 CARD_PUSH_DIR = None
+# 배차 거울 뿌리(`dispatch.mirror_path` 의 위). 러너·배차가 함께 읽는다 — 명령으로 띄울 때만 켠다.
+MIRROR_DIR = None
+MIXED_NAME = "섞임"
 CARD_GIT_TIMEOUT = 20          # 원격 명령 한 번의 상한(초) — 머리말 쓰기가 실행을 오래 붙잡지 않게
 CARD_PUSH_TRIES = 3            # 올리는 사이 원격이 움직여 밀렸을 때 다시 받아 만드는 횟수
 RETRY_TRIES = 3                # 인계·병합 호출이 일시적으로 실패했을 때 처음 포함 부르는 최대 횟수 (기록 52)
@@ -1529,11 +1534,83 @@ def _push_local(root, rel, card, mine):
     return "원격 없음", "", sha
 
 
-def card_push(path):
+def in_mirror(path):
+    """카드 경로가 배차 거울 뿌리(`MIRROR_DIR`) 아래인가. 사람의 작업 사본은 어떤 모양이든 아니다."""
+    if not MIRROR_DIR:
+        return False
+    top = os.path.realpath(MIRROR_DIR)
+    return os.path.realpath(path).startswith(top + os.sep)
+
+
+def mixed_dir(root):
+    """거울 뿌리 `root` 의 「섞임」 표시 폴더 — 거울 옆(배차의 `승인.json` 과 같은 자리)의 `섞임/`. 카드마다 `<카드 파일 이름>.json` 하나라
+    러너와 배차가 서로 다른 카드의 표시를 동시에 고쳐도 간섭하지 않는다."""
+    return os.path.join(os.path.dirname(root), MIXED_NAME)
+
+
+def mixed(root):
+    """{카드 파일 이름: {"올린 판": sha, "파일": 그때 거울 파일의 sha1}} — 올린 뒤 거울 파일을 올린 판으로 되쓰지 못한 카드."""
+    folder, out = mixed_dir(root), {}
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return out
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(folder, n), encoding="utf-8") as f:
+                got = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(got, dict):
+            out[n[:-len(".json")]] = got
+    return out
+
+
+def mark_mixed(root, name, entry):
+    """그 카드의 「섞임」 표시를 남기거나(`entry`, 원자적 쓰기) 지운다(None, 파일 지우기)."""
+    path = os.path.join(mixed_dir(root), name + ".json")
+    if entry is None:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(entry, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def file_sig(path):
+    with open(path, "rb") as f:
+        return hashlib.sha1(f.read()).hexdigest()
+
+
+def _write_back(root, rel, path, ref, pending):
+    """거울 카드를 원격에 올린 판(`ref:rel`)으로 되쓰고 색인 판도 그 판으로 맞춘다 — 올린 직후 거울 파일 == 올린 판.
+    원격에서 채택한 열쇠 값(사람이 원격에서 바꾼 상태 등)이 거울에 남지 않으면 다음 합치기가 이 기기 값으로 되돌린다.
+    `pending`(이번에 올리지 않은 열쇠의 이 기기 값)은 올린 판 위에 다시 얹는다 — 앞서 못 올린 쓰기를 잃지 않게."""
+    shown = _card_git(root, "show", "%s:%s" % (ref, rel))
+    ent = _card_git(root, "ls-tree", ref, "--", rel).stdout.split()
+    if shown.returncode or len(ent) < 3 or _head_map(shown.stdout) is None:
+        return False
+    tmp = path + ".push.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(_apply_keys(shown.stdout, pending) if pending else shown.stdout)
+    os.replace(tmp, path)
+    _card_git(root, "update-index", "--cacheinfo", "%s,%s,%s" % (ent[0], ent[2], rel), timeout=CARD_GIT_TIMEOUT)
+    return True
+
+
+def card_push(path, keys=None):
     """카드 머리말 고침을 원격 기준 가지에 커밋해 올린다. 결과 사전, 해당 없으면 None. 예외를 내지 않는다.
 
     그 카드 파일의 기계 열쇠 줄만 담는다 — 임시 색인으로 원격 끝 위에 커밋을 만들어 주소로 올리므로
-    작업 사본의 색인·파일·`HEAD` 와 사람이 쌓아 둔 커밋은 건드리지도 올리지도 않는다."""
+    작업 사본의 색인·파일·`HEAD` 와 사람이 쌓아 둔 커밋은 건드리지도 올리지도 않는다.
+    `keys` 를 주면 그 열쇠만 올린다. 카드가 배차 거울에 있으면 올린 뒤 거울 파일을 올린 판으로 되쓴다(`_write_back`)."""
     if not CARD_PUSH_DIR:
         return None
     try:
@@ -1542,6 +1619,12 @@ def card_push(path):
             mine = _head_map(f.read())
         if mine is None:
             return None
+        pending = {}
+        if keys is not None and not in_mirror(path):
+            keys = None                                  # 작업 사본은 예전처럼 모든 기계 열쇠를 올린다
+        if keys is not None:
+            pending = {k: v for k, v in mine.items() if k in CARD_KEYS and k not in keys}
+            mine = {k: v for k, v in mine.items() if k in keys}
         top = _card_git(os.path.dirname(path), "rev-parse", "--show-toplevel", timeout=CARD_GIT_TIMEOUT)
         if top.returncode:
             return None
@@ -1563,6 +1646,17 @@ def card_push(path):
             # 작업 파일에 사람이 고친 본문이 있으면 건드리지 않는다 — 그 사본은 사람의 것이고 정렬은 배차 직전(`align_cards`)이 한다
             if not err and cur == base and shown.returncode == 0 and card_without_keys(shown.stdout) == card_without_keys(open(path, encoding="utf-8").read()):
                 align_card_index(root, rel, tip)
+            elif in_mirror(path):
+                try:
+                    synced = bool(sha or tip) and _write_back(root, rel, path, sha or tip, pending)
+                except OSError:
+                    synced = False
+                name = os.path.basename(path)
+                if synced:
+                    mark_mixed(root, name, None)
+                else:
+                    print("       ! 거울 카드를 올린 판으로 되쓰지 못했다 — 섞임으로 표시해 배차가 막는다")
+                    mark_mixed(root, name, {"올린 판": sha or tip or "", "파일": file_sig(path)})
         out = {"repo": os.path.basename(root), "card": card, "결과": kind, "까닭": why, "커밋": sha,
                "때": dt.datetime.now().isoformat(timespec="seconds")}
         os.makedirs(CARD_PUSH_DIR, exist_ok=True)
@@ -1573,6 +1667,20 @@ def card_push(path):
     except Exception as err:        # noqa: BLE001 — 상태를 올리는 일이 실행을 멈출 이유가 없다
         print("       ! 머리말을 올리지 못했다 — %s" % err)
         return None
+
+
+def card_top(root):
+    """카드 파일(`_backlog_path`)이 `root` 와 같은 저장소의 다른 작업 폴더(배차 거울)에 있으면 그 작업 폴더 뿌리, 아니면 `root`.
+    카드 자리에서 잰 상대 경로를 `root` 에 붙여 산출물이 전처럼 프로젝트 사본·카드 작업 폴더에 가게 하는 데 쓴다."""
+    if not _backlog_path:
+        return root
+    git = lambda *a: _card_git(os.path.dirname(_backlog_path), *a, timeout=CARD_GIT_TIMEOUT)    # noqa: E731
+    top = git("rev-parse", "--show-toplevel").stdout.strip()
+    if not top or os.path.realpath(top) == os.path.realpath(root):
+        return root
+    mine = git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    theirs = _card_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=CARD_GIT_TIMEOUT).stdout.strip()
+    return top if mine and os.path.realpath(mine) == os.path.realpath(theirs) else root
 
 
 def list_cards(bl):
@@ -1591,6 +1699,21 @@ def _tracked_cards(bl):
     except (OSError, subprocess.SubprocessError):
         return set()
     return set(out.split("\0")) - {""}
+
+
+def move_new_cards(src, before, dst):
+    """`src` 에 `before` 뒤에 새로 생겼고 깃이 추적하지 않는 카드를 `dst` 로 옮긴다. `dst` 에 같은 이름이 있으면
+    `<이름>-2.md`·`-3.md` … 빈 이름으로 옮겨 카드를 잃지도 `src` 에 남기지도 않는다. 옮긴 뒤 이름 목록."""
+    moved = []
+    for name in sorted(list_cards(src) - set(before) - _tracked_cards(src)):
+        stem, n, new = os.path.splitext(name)[0], 1, name
+        while os.path.exists(os.path.join(dst, new)):
+            n += 1
+            new = "%s-%d.md" % (stem, n)
+        os.makedirs(dst, exist_ok=True)
+        shutil.move(os.path.join(src, name), os.path.join(dst, new))
+        moved.append(new)
+    return moved
 
 
 def demote_new_cards(bl, before):
@@ -5881,7 +6004,10 @@ def main(argv):
                 idx = [x[0] for x in order].index("03a")
                 continue
 
-        cards_before = list_cards(os.path.dirname(issue)) if num == "11" else None
+        retro_dir = os.path.join(root, os.path.relpath(os.path.dirname(issue), card_top(root))) if num == "11" else None
+        cards_before = list_cards(retro_dir) if num == "11" else None
+        away_before = (list_cards(os.path.dirname(issue)) if num == "11"
+                       and os.path.realpath(retro_dir) != os.path.realpath(os.path.dirname(issue)) else None)
         config_before = read_config(project) if num == "11" else None
         mprompt = None                         # 묶인 세션의 글 — 첫 시도에만 쓴다(01 인용 되돌림은 다시 만든다)
         follow = None                          # 묶인 뒤 단계의 위임문
@@ -5984,8 +6110,11 @@ def main(argv):
                 mprompt = None
             state["cost"] = round(state.get("cost", 0.0) + spent, 4)
             stage_cost = round(stage_cost + spent, 4)
+            if away_before is not None:         # 카드가 배차 거울에 있으면 회고가 그 옆에 쓴 카드를 아이디어로 되돌려 프로젝트 사본으로
+                demote_new_cards(os.path.dirname(issue), away_before)
+                move_new_cards(os.path.dirname(issue), away_before, retro_dir)
             if cards_before is not None:        # 회고가 쓴 카드는 어떤 끝이든 아이디어로
-                for name_ in demote_new_cards(os.path.dirname(issue), cards_before):
+                for name_ in demote_new_cards(retro_dir, cards_before):
                     print("       · 회고가 쓴 카드 %s 의 상태를 아이디어로 되돌렸다" % name_)
             if restore_config(project, config_before):    # 값은 사람이 바꾼다
                 print("       · 회고가 고친 %s 을 되돌렸다" % CONFIG_NAME)
@@ -6427,7 +6556,7 @@ def main(argv):
         try:
             plan = os.path.join(os.path.dirname(os.path.dirname(_backlog_path)), "plan")
             pool_no = backlog_get("시나리오")
-            rel = os.path.relpath(plan, root)
+            rel = os.path.relpath(plan, card_top(root))
             if not rel.startswith(".."):
                 # 카드가 본체 저장소 안이면 작업 폴더의 같은 자리에 카드별 파일로 쓴다 — 소각 커밋·PR 에
                 # 실려 사람 커밋 없이 기준 가지에 들어가고, 함께 돈 두 카드의 PR 이 같은 파일을 고치지 않는다.
@@ -6487,6 +6616,7 @@ if __name__ == "__main__":
         sys.exit(guard_main())
     STATUS_DIR = os.path.expanduser("~/.stop-loop/status")   # 명령으로 띄울 때만 켠다
     CARD_PUSH_DIR = os.path.expanduser("~/.stop-loop/card-push")
+    MIRROR_DIR = os.path.expanduser("~/.stop-loop/dispatch-mirror")
     SIGNALS_DIR = os.path.expanduser("~/.stop-loop/signals")
     LIVE_DIR = os.path.expanduser("~/.stop-loop/live")
     sys.exit(main(sys.argv[1:]))

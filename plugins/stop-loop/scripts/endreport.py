@@ -461,17 +461,19 @@ def _없음():
     yield None, None, []
 
 
-def main(argv):
+def main(argv, src=None):
+    """`src` 를 주면(배차의 거울) 시나리오·카드·개선 모음을 거기서 읽고, 보고서는 프로젝트 사본 `docs/plan/` 에 쓴다."""
     if len(argv) != 2 or not re.fullmatch(r"SC-\d{2}", argv[1]):
         print("사용법: python3 bin/endreport.py <프로젝트 경로> <SC-nn>")
         return 2
     project, no = os.path.abspath(argv[0]), argv[1]
-    plan = os.path.join(project, "docs", "plan")
+    src = src or project
+    plan = os.path.join(src, "docs", "plan")
     sc = next((s for s in board.read_scenarios(plan) if s["번호"] == no), None)
     if sc is None or sc["오류"]:
         print("끝 보고를 쓰지 않음: 시나리오 %s 를 읽지 못함" % no)
         return 1
-    cards = [c for c in board.read_cards(os.path.join(project, "docs", "backlog")) if c["시나리오"] == no]
+    cards = [c for c in board.read_cards(os.path.join(src, "docs", "backlog")) if c["시나리오"] == no]
     if not cards:
         print("끝 보고를 쓰지 않음: %s 에 묶인 카드 없음" % no)
         return 1
@@ -495,11 +497,12 @@ def main(argv):
             print("%s 돌리는 중: %s" % (c[0], " ; ".join(c[2]) or "(명령 없음)"))
             rows.append((c[0],) + check(c, project))
     hist = history_items(project, sorted(c["file"] for c in cards))
-    path = os.path.join(plan, board.END_REPORT % no)
+    os.makedirs(os.path.join(project, "docs", "plan"), exist_ok=True)
+    path = os.path.join(project, "docs", "plan", board.END_REPORT % no)
     now = dt.datetime.now().replace(microsecond=0)
     지표 = _목표지표(project, no, rows, now)
     손수 = len(_사람손_줄(project, no))
-    text = _보고서(sc, cards, rows, hist, 지표 + [""] + _개선(project, no, 손수), now, 판)   # 다 센 뒤에 연다 — 오류가 파일을 비우지 않게
+    text = _보고서(sc, cards, rows, hist, 지표 + [""] + _개선(src, no, 손수), now, 판)   # 다 센 뒤에 연다 — 오류가 파일을 비우지 않게
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
     n = lambda k: sum(1 for r in rows if r[1] == k)  # noqa: E731
@@ -508,14 +511,16 @@ def main(argv):
     return 0
 
 
-def auto(project):
+def auto(project, src=None):
     """카드가 모두 완료인데 끝 보고가 없거나 「다룬 카드」가 지금 묶음과 다른 시나리오에 끝 보고를 쓴다.
+    시나리오·카드는 `src`(배차의 거울, 없으면 `project`)에서 읽고 끝 보고는 `project` 에서 보고 쓴다.
     시도한 번호 목록을 돌려준다. 하나가 예외를 던져도 다음으로 간다(정리 `--실행` 이 부른다)."""
     project = os.path.abspath(project)
+    src = src or project
     plan = os.path.join(project, "docs", "plan")
-    cards = board.read_cards(os.path.join(project, "docs", "backlog"))
+    cards = board.read_cards(os.path.join(src, "docs", "backlog"))
     done = []
-    for sc in board.read_scenarios(plan):
+    for sc in board.read_scenarios(os.path.join(src, "docs", "plan")):
         mine = [c for c in cards if c["시나리오"] == sc["번호"]]
         if (sc["오류"] or sc["상태"] not in ("확정", "구현 중") or not mine
                 or any(c["상태"] != "완료" for c in mine)
@@ -523,7 +528,7 @@ def auto(project):
             continue
         done.append(sc["번호"])
         try:
-            main([project, sc["번호"]])
+            main([project, sc["번호"]], src)
         except Exception as ex:  # noqa: BLE001 — 끝 보고 하나의 오류가 정리를 멈추지 않는다
             print("끝 보고를 쓰지 못함: %s — %s" % (sc["번호"], ex))
     return done

@@ -15,10 +15,12 @@
     python3 bin/dispatch.py --상주
 """
 import datetime as dt
+import hashlib
 import json
 import os
 import plistlib
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -44,6 +46,7 @@ STOP_FILE = os.path.expanduser("~/.stop-loop/dispatch.stop")             # 있�
 STATUS_FILE = os.path.expanduser("~/.stop-loop/status/dispatch.json")    # 상주 배차의 살아 있음 파일 — 보드가 읽는다
 PLUGIN_JSON = os.path.join(runner.HQ, ".claude-plugin", "plugin.json")   # 자기 코드가 든 플러그인 폴더의 판 파일
 CONFIG_DIR = "~/.claude"                                                 # 설치 기록을 읽는 설정 폴더
+MIRROR_PATHS = ("docs/backlog", "docs/plan", runner.CONFIG_NAME)
 LAUNCH_LABEL = "dawn-island.stop-loop.dispatch"
 WAIT_PR = "앞 카드 PR 병합 기다림"
 
@@ -223,6 +226,16 @@ def read_cards(project_path):
         cards.append({"file": fname, "path": path, "시작점": starts, **{k: head.get(k, "")
                       for k in ("상태", "시나리오", "요소", "선행", "기기")}})
     return cards, None
+
+
+def blocked_cards(project_path, src, conflicted=()):
+    """거울(`src`)에서 집기·승격·이어받기·요청 처리의 대상에서 뺄 카드 파일 이름 — 거울이 추적하지 않는 카드(사람이 승격한 적이
+    없는 카드: 회고가 거울에 쓴 것, 원격에서 지워진 것)와 머리말이 원격과 맞물리지 않은 카드(`mirror` 가 돌려준 `conflicted`).
+    판정(돌고 있는 카드·선행·승인)은 이 카드들까지 본다. `src` 가 작업 사본이면 빈 집합."""
+    if os.path.abspath(src) == os.path.abspath(project_path):
+        return set()
+    folder = os.path.join(src, "docs", "backlog")
+    return (runner.list_cards(folder) - runner._tracked_cards(folder)) | set(conflicted)
 
 
 CARD_PREFIX = "카드:"
@@ -438,19 +451,90 @@ def judge(scenario, cards, board_cards):
     return why, [c for c in mine if c["상태"] == "아이디어" and _ready(c, cards, {no: scenario.get("이슈")})]
 
 
-def promote(project, name=None):
-    """승인된 시나리오의 요소 카드를 대기로 올린다. 찍을 줄 목록(거부·쓰기 실패)을 돌려준다."""
+def approved_path(project):
+    """배차가 거울에서 승인을 처리한 시나리오의 기억 파일 — 거울 옆(`mirror_path` 의 부모 폴더)의 `승인.json`."""
+    return os.path.join(os.path.dirname(mirror_path(project)), "승인.json")
+
+
+def approved(project):
+    """{시나리오 번호: {"때": 처리한 때, "해시": 그때 원격 시나리오 글의 `scenario_sig`}}. 없거나 못 읽으면 빈 사전.
+    승인의 근거가 아니라 「이 판의 승인을 이미 처리했다」의 기억이다."""
+    try:
+        with open(approved_path(project), encoding="utf-8") as f:
+            got = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {no: v for no, v in got.items() if isinstance(v, dict)} if isinstance(got, dict) else {}
+
+
+def _save_approved(project, got):
+    path = approved_path(project)
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(got, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def scenario_sig(path):
+    """시나리오 글에서 「상태」 표 줄을 뺀 내용의 해시. 못 읽으면 None. 상태 칸을 빼는 까닭은 배차가 상태를 「구현 중」으로 바꿔도
+    같은 판으로 보려는 것이고, 그 밖의 글이 하나라도 바뀌면(되돌림·다시 확정·번호 재사용) 다른 판이다."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    body = [l for l in lines if not (l.strip().startswith("|") and board._칸(l)[:1] == ["상태"])]
+    return hashlib.sha1("\n".join(body).encode("utf-8")).hexdigest()
+
+
+def scenario_states(project, src=None):
+    """시나리오 번호 → 상태. 시나리오는 `src`(배차의 `source` 자리, 없으면 `project`)에서 읽는다.
+    `src` 가 거울이면 원격 끝의 「확정」 시나리오를, 지금 원격 판(`scenario_sig`)의 승인을 배차가 이미 처리했거나(`approved`)
+    작업 사본의 같은 시나리오가 상태 칸 말고는 원격 판과 같고 「구현 중」일 때만 「구현 중」으로 본다. 판단이 서지 않으면 승인 안 됨 쪽이다."""
+    src = src or project
+    found = board.read_scenarios(os.path.join(src, "docs", "plan"))
+    out = {sc["번호"]: sc["상태"] for sc in found}
+    if os.path.abspath(src) == os.path.abspath(project):
+        return out
+    memory = approved(project)
+    local = {sc["번호"]: sc for sc in board.read_scenarios(os.path.join(project, "docs", "plan"))}
+    for sc in found:
+        no = sc["번호"]
+        if sc["상태"] != "확정":
+            continue
+        sig = scenario_sig(os.path.join(src, "docs", "plan", sc["file"]))
+        mine = local.get(no)
+        if sig and (memory.get(no, {}).get("해시") == sig or (
+                mine and mine["상태"] == "구현 중" and scenario_sig(os.path.join(project, "docs", "plan", mine["file"])) == sig)):
+            out[no] = "구현 중"
+    return out
+
+
+def promote(project, name=None, src=None, blocked=None):
+    """승인된 시나리오의 요소 카드를 대기로 올린다. 찍을 줄 목록(거부·쓰기 실패)을 돌려준다.
+    시나리오와 카드는 `src`(없으면 `project`)에서 읽고 카드 머리말도 거기 쓴다. 승인 표시(시나리오 상태·사람 손 기록)는 `project` 에 쓴다.
+    판정은 모든 카드를 보고, `blocked`(없으면 `blocked_cards`) 카드는 올리지 않는다."""
     name = name or os.path.basename(os.path.abspath(project))
-    plan = os.path.join(project, "docs", "plan")
+    src = src or project
+    plan = os.path.join(src, "docs", "plan")
     if not os.path.isdir(plan):
         return []
-    cards, why = read_cards(project)
+    cards, why = read_cards(src)
     if why:
         return []
-    bcards = board.read_cards(os.path.join(project, "docs", "backlog"))
+    blocked = blocked_cards(project, src) if blocked is None else blocked
+    bcards = board.read_cards(os.path.join(src, "docs", "backlog"))
+    states = scenario_states(project, src)
+    if os.path.abspath(src) != os.path.abspath(project):
+        memory = approved(project)
+        stale = [no for no in memory if states.get(no) not in ("확정", "구현 중")]
+        if stale:
+            _save_approved(project, {no: v for no, v in memory.items() if no not in stale})
+    mark = os.path.join(project, "docs", "plan")
     lines = []
     for sc in board.read_scenarios(plan):
         no = sc["번호"]
+        sc = dict(sc, 상태=states.get(no, sc["상태"]))
         if sc["오류"] or sc["상태"] not in ("확정", "구현 중"):
             continue
         try:
@@ -462,6 +546,7 @@ def promote(project, name=None):
             why = []
         else:
             why, lift = judge(sc, cards, bcards)
+        lift = [c for c in lift if c["file"] not in blocked]
         if why:
             lines.append("승인 거부 — %s/%s: %s" % (name, no, "; ".join(why)))
             continue
@@ -469,23 +554,26 @@ def promote(project, name=None):
             for c in lift:
                 backlog.set_status(c["path"], "대기")
             if sc["상태"] == "확정":
-                log = os.path.join(plan, "사람손-%s.md" % no)
+                log = os.path.join(mark, "사람손-%s.md" % no)
                 seen = os.path.exists(log) and "· 승인 ·" in open(log, encoding="utf-8").read()
                 board.record_resolved(project, {
                     "시나리오": no, "종류": "승인", "열어 볼 곳": sc["file"],
                     "기다리는 것": "요소 카드 %d장 대기로" % len(lift),
                     "생긴 때": dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
                     "셈": "사람 손" if seen else "시작"})
-                set_scenario_status(plan, no, "구현 중")   # 마지막 — 이것이 승인을 받아들인 표시다
+                set_scenario_status(mark, no, "구현 중")   # 마지막 — 이것이 승인을 받아들인 표시다
+                if os.path.abspath(src) != os.path.abspath(project):
+                    _save_approved(project, dict(approved(project), **{no: {
+                        "때": dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+                        "해시": scenario_sig(os.path.join(plan, sc["file"]))}}))
         except OSError as e:
             lines.append("승격하지 못함 — %s/%s: %s" % (name, no, e))
     return lines
 
 
-def held(project):
-    """시나리오 파일이 있고 상태가 「구현 중」이 아닌 시나리오 번호 집합."""
-    return {s["번호"] for s in board.read_scenarios(os.path.join(project, "docs", "plan"))
-            if s["상태"] != "구현 중"}
+def held(project, src=None):
+    """시나리오 파일이 있고 상태(`scenario_states`)가 「구현 중」이 아닌 시나리오 번호 집합."""
+    return {no for no, st in scenario_states(project, src).items() if st != "구현 중"}
 
 
 def lists(project):
@@ -508,7 +596,7 @@ def check_account(project_path, card_path):
     old = runner._backlog_path
     runner._backlog_path = card_path
     try:
-        runner.backlog_set(상태="보류",
+        runner.backlog_set(("상태", "멈춘이유"), 상태="보류",
                            멈춘이유="GitHub 계정 %s 의 토큰을 얻지 못해 배차가 시작하지 않음" % account)
     finally:
         runner._backlog_path = old
@@ -516,11 +604,11 @@ def check_account(project_path, card_path):
 
 
 def _set_head(card_path, **fields):
-    """카드 머리말을 러너의 `backlog_set` 으로 고친다(`check_account` 와 같은 방식). 썼으면 True."""
+    """카드 머리말을 러너의 `backlog_set` 으로 고친다(`check_account` 와 같은 방식). 썼으면 True. 원격에는 고친 열쇠만 올린다."""
     old = runner._backlog_path
     runner._backlog_path = card_path
     try:
-        return runner.backlog_set(**fields)
+        return runner.backlog_set(tuple(fields), **fields)
     finally:
         runner._backlog_path = old
 
@@ -676,23 +764,24 @@ def _project_env(project_path):
 
 
 def sync_remote(project_path):
-    """원격 기준 가지를 빨리감기로만 받는다. 받았거나 받을 것이 없으면 None, 건너뛰면 까닭 글. 예외를 내지 않는다.
+    """원격 기준 가지를 빨리감기로만 받는다. `(건너뛴 까닭, 받은 원격 끝 sha)` — 받았거나 받을 것이 없으면 까닭이 None,
+    원격이 없거나 받지 못하면 끝이 None. 예외를 내지 않는다.
     받는 조건: 작업 사본이 기준 가지에 있고 · 커밋 안 된 변경이 없거나 카드 기계 열쇠 줄뿐이고 · 빨리감기가 된다.
     병합·되감기·덮어쓰기는 하지 않는다."""
     try:
         if not os.path.exists(os.path.join(project_path, ".git")):
-            return None
+            return None, None
         env = _project_env(project_path)
         git = lambda *a, **k: runner._card_git(project_path, *a, env=env, **k)       # noqa: E731
         url = git("remote", "get-url", "origin").stdout.strip()
         if not url:
-            return None
+            return None, None
         base, tip, err = runner._remote_tip(project_path, url, env)
         if err:
-            return "원격을 받지 못함: " + err
+            return "원격을 받지 못함: " + err, None
         cur = git("symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or "(분리된 HEAD)"
         if cur != base:
-            return "기준 가지가 아닌 가지 %s 에 있음" % cur
+            return "기준 가지가 아닌 가지 %s 에 있음" % cur, tip
         for line in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines():
             rel = line[3:].strip().strip('"')
             if line[:2] in (" M", "M ", "MM") and rel.startswith("docs/backlog/") and rel.endswith(".md"):
@@ -701,21 +790,195 @@ def sync_remote(project_path):
                     with open(os.path.join(project_path, rel), encoding="utf-8") as f:
                         new = f.read()
                 except (OSError, UnicodeDecodeError):
-                    return "커밋 안 된 변경: " + rel
+                    return "커밋 안 된 변경: " + rel, tip
                 if old.returncode == 0 and runner.card_without_keys(old.stdout) == runner.card_without_keys(new):
                     continue
-            return "커밋 안 된 변경: " + rel
+            return "커밋 안 된 변경: " + rel, tip
         if git("merge-base", "--is-ancestor", tip, "HEAD").returncode == 0:
-            return None
+            return None, tip
         if git("merge-base", "--is-ancestor", "HEAD", tip).returncode:
-            return "빨리감기가 안 됨: 작업 사본 %s 에 원격에 없는 커밋이 있음" % base
+            return "빨리감기가 안 됨: 작업 사본 %s 에 원격에 없는 커밋이 있음" % base, tip
         align_cards(project_path, env)
         res = git("merge", "--ff-only", tip)
         if res.returncode:
-            return "빨리감기가 안 됨: " + ((res.stderr or res.stdout).strip().splitlines() or ["?"])[-1]
-        return None
+            return "빨리감기가 안 됨: " + ((res.stderr or res.stdout).strip().splitlines() or ["?"])[-1], tip
+        return None, tip
     except Exception as e:                # noqa: BLE001 — 원격 맞추기가 바퀴를 죽이지 않는다
-        return "원격을 받지 못함: %s" % e
+        return "원격을 받지 못함: %s" % e, None
+
+
+def mirror_path(project_path):
+    """그 프로젝트의 거울 작업 폴더 — `runner.MIRROR_DIR/<경로 해시>/<프로젝트 폴더 이름>`. 폴더 이름은 머리말 올리기 결과 파일 이름(`card_push`)과 같게 둔다."""
+    p = os.path.abspath(project_path)
+    return os.path.join(runner.MIRROR_DIR, hashlib.sha1(p.encode("utf-8")).hexdigest()[:8], os.path.basename(p))
+
+
+def _last_pushed(dest, rel, tip):
+    """원격 끝 `tip` 의 이력에서 이 기기가 마지막으로 올린 그 카드 판의 머리말(`Loop-Card-Host` 꼬리표 커밋). 없으면 None —
+    `runner._base_map` 과 달리 공통 조상으로 물러나지 않는다(물러나면 사람이 원격에서 고친 열쇠와의 맞물림을 놓친다)."""
+    sha = runner._card_git(dest, "log", tip, "-n1", "--format=%H",
+                           "--grep=^Loop-Card-Host: %s$" % re.escape(socket.gethostname()), "--", rel).stdout.strip()
+    if not sha:
+        return None
+    shown = runner._card_git(dest, "show", "%s:%s" % (sha, rel))
+    return runner._head_map(shown.stdout) if shown.returncode == 0 else None
+
+
+def _rebase_card(dest, rel, base_text, tip):
+    """이 기기가 쓴 흔적이 있는 거울 카드(`base_text` = 쓰기 전 색인 판)를 원격 끝 판 위에 이 기기의 머리말 열쇠만 얹어 다시 쓴다.
+    합치기는 `runner._merge_keys` 다 — 색인 판을 기준으로 맞물리지 않으면 이 기기가 마지막으로 올린 판(`_last_pushed`)을 기준으로
+    한 번 더 본다(러너의 마지막 쓰기만 못 올라간 카드가 영영 맞물리지 않음으로 남지 않게). 본문이 쓰기 전과 다르거나 원격에 카드가 없으면 그대로 둔다. 같은 열쇠를 양쪽이 다르게 고쳤으면
+    그대로 두고 그 열쇠를 돌려준다(아니면 None)."""
+    path = os.path.join(dest, rel)
+    shown = runner._card_git(dest, "show", "%s:%s" % (tip, rel))
+    with open(path, encoding="utf-8") as f:
+        mine = f.read()
+    if shown.returncode or runner.card_without_keys(mine) != runner.card_without_keys(base_text):
+        return None
+    m, t, b = runner._head_map(mine), runner._head_map(shown.stdout), runner._head_map(base_text)
+    if m is None or t is None or b is None:
+        return None
+    values, conflict = runner._merge_keys(m, t, b)
+    if conflict:
+        pushed = _last_pushed(dest, rel, tip)
+        if pushed is not None:
+            values, conflict = runner._merge_keys(m, t, pushed)
+    if conflict:
+        return conflict
+    tmp = path + ".dispatch.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(runner._apply_keys(shown.stdout, values) if values else shown.stdout)
+    os.replace(tmp, path)
+    return None
+
+
+def _rescue(dest, rel, project_path):
+    """원격 끝이 더한 파일과 이름이 같은, 거울에만 있던(추적하지 않던) 카드를 작업 사본 `docs/backlog` 로 아이디어로 옮긴다 —
+    회고가 거울에 쓴 카드를 원격 판으로 덮어 잃지 않게. 같은 이름이 있으면 `<이름>-2.md` … 로. 옮긴 이름, 카드가 아니거나 못 옮기면 None."""
+    if not (rel.startswith("docs/backlog/") and rel.endswith(".md") and "/" not in rel[len("docs/backlog/"):]):
+        return None
+    home = os.path.join(project_path, "docs", "backlog")
+    stem, n, new = os.path.splitext(os.path.basename(rel))[0], 1, os.path.basename(rel)
+    while os.path.exists(os.path.join(home, new)):
+        n += 1
+        new = "%s-%d.md" % (stem, n)
+    try:
+        before = runner.list_cards(home)
+        os.makedirs(home, exist_ok=True)
+        shutil.move(os.path.join(dest, rel), os.path.join(home, new))
+        runner.demote_new_cards(home, before)
+    except OSError:
+        return None
+    return new
+
+
+def mirror(project_path, tip, keep=()):
+    """원격 끝 `tip` 에 맞춘 배차 몫 거울 작업 폴더 `(경로, 알릴 까닭 목록, 맞물리지 않은 카드 파일 이름 집합)` — 못 맞추면 경로가 None 이고 까닭이 하나.
+    `mirror_path` 에 분리된 HEAD 의 작업 폴더로 두고 `MIRROR_PATHS` 만 꺼낸다(처음 한 번 만들고 바퀴마다 끝을 옮긴다).
+    `keep`(돌고 있거나 막 넘긴 카드 파일 이름)은 파일도 색인 판도 건드리지 않는다 — 원격에서 지워졌어도 끝난 뒤 바퀴에 정리한다.
+    이 기기가 쓴 흔적이 있는 파일(색인 판과 다른 파일)은 원격 판으로 덮지 않고 `_rebase_card` 로 합친다. 같은 열쇠를 양쪽이 다르게 고친
+    카드는 색인 판을 쓰기 전 판으로 두어 바퀴마다 다시 맞물림을 알린다(조용히 이 기기 값으로 굳지 않게).
+    원격에서 지운 파일은 지운다 — 이 기기가 쓴 흔적이 머리말뿐이면 함께 지우고, 본문까지 다르면 남기고 알린다. 사람의 작업 사본은 건드리지 않는다."""
+    dest = mirror_path(project_path)
+    git = lambda *a, **k: runner._card_git(dest, *a, **k)       # noqa: E731
+    if not os.path.isdir(dest):
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        res = runner._card_git(project_path, "worktree", "add", "-f", "--detach", "--no-checkout", dest, tip)
+        if res.returncode:
+            return None, ["거울 작업 폴더를 만들지 못함: " + ((res.stderr or res.stdout).strip().splitlines() or ["?"])[-1]], set()
+    listed = lambda: set(filter(None, git("ls-files", "-z", "--", *MIRROR_PATHS).stdout.split("\0")))  # noqa: E731
+    keep = {"docs/backlog/" + f for f in keep if os.path.exists(os.path.join(dest, "docs", "backlog", f))}
+    mix = runner.mixed(dest)
+    mixed_rels = {"docs/backlog/" + n for n in mix}
+    written = {}
+    for rel in filter(None, git("diff", "--name-only", "-z", "--", *MIRROR_PATHS).stdout.split("\0")):
+        if rel not in keep and rel not in mixed_rels and os.path.exists(os.path.join(dest, rel)):
+            written[rel] = git("show", ":" + rel).stdout
+    entries = {e.split("\t", 1)[1]: e for e in git("ls-files", "-s", "-z", "--", *(keep | set(written))).stdout.split("\0")
+               if "\t" in e} if keep or written else {}
+    before = listed()
+    old = git("rev-parse", "-q", "--verify", "HEAD").stdout.strip()
+    res = git("reset", "-q", tip)
+    if not old or res.returncode:
+        return None, ["거울 작업 폴더를 원격 끝으로 옮기지 못함: " + ((res.stderr or res.stdout).strip().splitlines() or ["?"])[-1]], set()
+    gone = before - listed()
+    notes, hold, conflicted = [], set(keep), set()
+    for rel in sorted(gone - keep):
+        path = os.path.join(dest, rel)
+        if rel in written:
+            with open(path, encoding="utf-8") as f:
+                if runner.card_without_keys(f.read()) != runner.card_without_keys(written[rel]):
+                    notes.append("원격에서 지운 카드에 이 기기가 고친 본문이 있어 거울에 남김: %s" % rel)
+                    continue
+        if os.path.exists(path):
+            os.remove(path)
+    for rel, base_text in written.items():
+        if rel in gone:
+            continue
+        key = _rebase_card(dest, rel, base_text, tip)
+        if key:
+            hold.add(rel)
+            conflicted.add(os.path.basename(rel))
+            notes.append("머리말 %s 을 이 기기와 원격이 다르게 고쳐 맞물리지 않음: %s" % (key, rel))
+    for name, entry in sorted(mix.items()):
+        rel, path = "docs/backlog/" + name, os.path.join(dest, "docs", "backlog", name)
+        if rel in keep:
+            conflicted.add(name)
+            notes.append("올린 뒤 거울을 맞추지 못함: %s" % rel)
+            continue
+        if not os.path.exists(path):
+            runner.mark_mixed(dest, name, None)
+            continue
+        shown = git("show", "%s:%s" % (tip, rel))
+        if shown.returncode == 0 and isinstance(entry, dict) and runner.file_sig(path) == entry.get("파일"):
+            tmp = path + ".dispatch.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(shown.stdout)
+            os.replace(tmp, path)
+            runner.mark_mixed(dest, name, None)
+            continue
+        conflicted.add(name)
+        notes.append("올린 뒤 거울을 맞추지 못함: %s" % rel)
+    restore = "".join(entries[rel] + "\0" for rel in hold if rel in entries)
+    if restore and git("update-index", "-z", "--index-info", input=restore).returncode:
+        return None, ["거울 작업 폴더의 색인 판을 되돌리지 못함"], set()
+    todo = []
+    for rel in git("diff", "--name-only", "-z", "--", *MIRROR_PATHS).stdout.split("\0"):
+        if not rel or rel in keep or rel in written or rel in mixed_rels:
+            continue
+        if rel not in before and os.path.exists(os.path.join(dest, rel)):
+            moved = _rescue(dest, rel, project_path)
+            if not moved:
+                notes.append("원격이 더한 파일과 이름이 같은 거울의 파일을 덮지 않음: %s" % rel)
+                continue
+            notes.append("원격이 더한 파일과 이름이 같은 거울의 카드를 작업 사본으로 옮김: %s → %s" % (rel, moved))
+        todo.append(rel)
+    if todo and git("checkout-index", "-f", "-z", "--stdin", input="\0".join(todo)).returncode:
+        return None, ["거울 작업 폴더에 원격 끝의 파일을 꺼내지 못함"], set()
+    return dest, notes, conflicted
+
+
+def source(project_path, keep=()):
+    """`(카드·요청·시나리오를 읽고 카드 머리말을 쓰는 프로젝트 자리, 건너뛴 까닭 목록, 이 바퀴에 일해도 되는가, 뺄 카드)`.
+    뺄 카드는 `blocked_cards` — 작업 사본이면 빈 집합. 상주·한 번짜리 배차가 함께 쓴다.
+    원격을 빨리감기로 받는다(`sync_remote`). 머리말 고침이 원격에 올라가지 않는 배차(`runner.CARD_PUSH_DIR` 없음, 인계 방식 local)는
+    작업 사본이 참이라 늘 작업 사본이다. 아니면 작업 사본이 원격 끝을 못 따라가거나 거울이 이미 있을 때 원격 끝으로 옮긴 거울(`mirror`)이다 —
+    한 번 거울로 돈 프로젝트는 작업 사본으로 물러나지 않는다. 받기나 옮기기가 실패한 바퀴에는 옮기지 않은 거울과 「일하지 않음」을 돌려준다."""
+    why, tip = sync_remote(project_path)
+    whys = [why] if why else []
+    if not (runner.MIRROR_DIR and runner.CARD_PUSH_DIR) or runner.load_models(project_path).get("_handoff") == "local":
+        return project_path, whys, True, set()
+    dest = mirror_path(project_path)
+    had = os.path.isdir(dest)
+    if tip and (why or had):
+        try:
+            got, notes, conflicted = mirror(project_path, tip, keep)
+        except OSError as e:
+            got, notes, conflicted = None, ["거울 작업 폴더를 쓰지 못함: %s" % e], set()
+        whys += notes
+        if got:
+            return got, whys, True, blocked_cards(project_path, got, conflicted)
+    return (dest, whys, False, set()) if had else (project_path, whys, True, set())
 
 
 def _head(project_path):
@@ -775,6 +1038,16 @@ def 상주_끄기():
     return 0
 
 
+def _key(name, card):
+    """넘긴·돌고 있는 카드의 열쇠 — (프로젝트 이름, 카드 파일 이름). 작업 사본과 거울 어느 쪽에서 읽어도 같은 카드다."""
+    return name, card["file"]
+
+
+def _at(src, name, keys):
+    """열쇠 가운데 그 프로젝트 것을 `src` 의 카드 경로 집합으로 — 경로로 비교하는 `pick_next`·`pick_rehandoff` 에 넘긴다."""
+    return {os.path.join(src, "docs", "backlog", f) for n, f in keys if n == name}
+
+
 class _Why(dict):
     """프로젝트 이름 → 건너뛴 까닭. 같은 바퀴에 까닭이 둘 이상이면 덮어쓰지 않고 「 · 」 로 잇는다."""
 
@@ -792,14 +1065,16 @@ class _Resident:
     인자 없는 배차가 「한 번」 동안만 들고 있던 상태(handed·dead·shown)는 여기서 바퀴마다 풀린다."""
 
     def __init__(self):
-        self.handed = set()      # 넘긴 카드 경로 — 러너가 돌지 않고 디스크 상태가 대기가 아니게 된 것을 보면 풀린다
-        self.running = {}        # 카드 경로 → (프로젝트 이름, 프로세스, 카드)
+        self.handed = set()      # 넘긴 카드 열쇠(`_key`) — 러너가 돌지 않고 디스크 상태가 대기가 아니게 된 것을 보면 풀린다
+        self.running = {}        # 카드 열쇠 → (프로젝트 이름, 프로세스, 카드)
         self.dead = set()        # 토큰을 못 얻어 더 보지 않는 프로젝트 — 바퀴마다 토큰을 다시 묻는다
-        self.probed = {}         # 재인계 후보 경로 → 판정한 때의 작업 사본 HEAD
+        self.probed = {}         # 재인계 후보 카드 열쇠 → 판정한 때의 카드 자리 HEAD
         self.prev_shown, self.cur_shown = set(), set()
         self.skipped, self.skipwheel = _Why(), set()
         self.paths = {}
-        self.seen = {}           # 자동 이어받기 후보 카드 경로 → 처음 본 때(`_mono`) — 메모리에만 둔다
+        self.srcs = {}
+        self.blocked = {}        # 프로젝트 이름 → 이 바퀴에 집기·승격·이어받기·요청에서 뺄 카드 파일 이름(`blocked_cards`)
+        self.seen = {}           # 자동 이어받기 후보 카드 열쇠 → 처음 본 때(`_mono`) — 메모리에만 둔다
         self.wheel, self.stop, self.drift = 0, False, ""
         self.cap = max_parallel()
 
@@ -824,8 +1099,8 @@ class _Resident:
             del self.running[key]
             if board.front_matter(card["path"]).get("상태", "") != "대기":
                 self.handed.discard(key)
-            backlog.tidy(self.paths[name], 실행=True)     # 병합된 카드를 완료로, 끝 보고 방아쇠
-            endreport.auto(self.paths[name])
+            backlog.tidy(self.paths[name], 실행=True, src=self.srcs.get(name))     # 병합된 카드를 완료로, 끝 보고 방아쇠
+            endreport.auto(self.paths[name], src=self.srcs.get(name))
 
     def visit(self, name, path, device):
         if name in self.dead:
@@ -834,40 +1109,45 @@ class _Resident:
                 self.skipped[name] = "계정 토큰 없음"
                 return
             self.dead.discard(name)
-        why = sync_remote(path)
-        if why:
+        src, whys, live, self.blocked[name] = source(path, keep={f for n, f in self.running if n == name})
+        for why in whys:
             self.skipped[name] = why
-        self.requests(name, path)
-        backlog.tidy(path, 실행=True)
-        for line in promote(path, name):
+        self.srcs[name] = src
+        if not live:
+            return
+        self.requests(name, path, src)
+        backlog.tidy(path, 실행=True, src=src)
+        for line in promote(path, name, src, self.blocked[name]):
             self.cur_shown.add(line)
             if line not in self.prev_shown:
                 print(line)
-        cards, why = read_cards(path)
-        for line in ([] if why else prereq_notes(name, cards, lists(path))):
+        cards, why = read_cards(src)
+        for line in ([] if why else prereq_notes(name, cards, lists(src))):
             self.cur_shown.add(line)
             if line not in self.prev_shown:
                 print(line)
-        self.auto_resume(name, path)
-        while len(self.running) < self.cap and self.take(name, path, device):
+        self.auto_resume(name, path, src)
+        while len(self.running) < self.cap and self.take(name, path, src, device):
             pass
 
-    def auto_resume(self, name, path):
+    def auto_resume(self, name, path, src):
         """일시적 실패로 멈춘 이 기기의 보류 카드를 AUTO_RESUME_WAIT 초 기다린 뒤 실행마다 한 번 `--resume` 으로 잇는다.
-        「한 번」은 실행 폴더의 표지 파일만으로 센다. 사람 요청(`requests`)이 먼저 돌고, 돌고 있는 카드·동시 상한이 찬 바퀴는 미룬다."""
-        folder = os.path.join(path, "docs", "backlog")
+        「한 번」은 실행 폴더의 표지 파일만으로 센다. 사람 요청(`requests`)이 먼저 돌고, 돌고 있는 카드·동시 상한이 찬 바퀴는 미룬다.
+        카드는 `src`(`source`)에서 읽고, 실행 폴더는 프로젝트 `path` 옆에서 찾는다 — 이 둘은 다른 자리일 수 있다."""
+        folder = os.path.join(src, "docs", "backlog")
         live = set()
         for fname in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
             card_path = os.path.join(folder, fname)
             if not (fname.endswith(".md") and os.path.isfile(card_path)):
                 continue
-            if card_path in self.running:
+            key = (name, fname)
+            if key in self.running:
                 continue
             head = board.front_matter(card_path)
-            if not auto_resume_candidate(head):
+            if fname in self.blocked.get(name, ()) or not auto_resume_candidate(head):
                 continue
-            live.add(card_path)
-            first = self.seen.setdefault(card_path, _mono())
+            live.add(key)
+            first = self.seen.setdefault(key, _mono())
             if _mono() - first < AUTO_RESUME_WAIT or len(self.running) >= self.cap:
                 continue
             stem = os.path.splitext(fname)[0]
@@ -897,21 +1177,22 @@ class _Resident:
             if not _set_head(card_path, 요청결과=json.dumps(row, ensure_ascii=False)):
                 print("자동 이어받기 보임칸을 쓰지 못함 — %s/%s" % (name, fname))
             print("자동 이어받음 — %s/%s" % (name, fname))
-            self.seen.pop(card_path, None)
-            self.handed.add(card_path)
+            self.seen.pop(key, None)
+            self.handed.add(key)
             env = dict(os.environ, STOP_LOOP_DEVICE=this_machine())
-            self.running[card_path] = (name, subprocess.Popen([sys.executable, RUNNER, path, card_path, "--resume"], env=env),
-                                       {"file": fname, "path": card_path})
-        for key in [k for k in self.seen if os.path.dirname(k) == folder and k not in live]:
+            self.running[key] = (name, subprocess.Popen([sys.executable, RUNNER, path, card_path, "--resume"], env=env),
+                                 {"file": fname, "path": card_path})
+        for key in [k for k in self.seen if k[0] == name and k not in live]:
             del self.seen[key]
 
-    def requests(self, name, path):
+    def requests(self, name, path, src):
         """원격에서 받은 `docs/backlog/_요청/*.json`(보드가 올린 답·이어받기·보류로 두기·고칠 점)를 이 기기가 돌던 카드에 대해서만 처리한다.
+        요청과 카드는 `src`(`source`)에서 읽고 쓴다.
         답·이어받기·보류로 두기는 보류 카드만, 고칠 점은 PR 이 열린 검토 카드만 받는다 — 고칠 점은 `runner.start_fix` 로 07 입력을 두고
         07 부터 이어받게 한다. PR 상태를 못 읽으면 아무것도 쓰지 않고 다음 바퀴에 다시 본다.
         처리했는가는 카드 머리말 `요청결과` 의 번호로 가른다. 띄우기 전에 그 값을 쓰고 못 쓰면 띄우지 않는다. 동시 상한이 찼거나
         그 카드가 이미 돌고 있으면 아무것도 쓰지 않고 다음 바퀴로 미룬다."""
-        folder = os.path.join(path, "docs", "backlog", "_요청")
+        folder = os.path.join(src, "docs", "backlog", "_요청")
         if not os.path.isdir(folder):
             return
         for fname in sorted(os.listdir(folder)):
@@ -929,7 +1210,7 @@ class _Resident:
             except (OSError, ValueError, KeyError, TypeError) as e:
                 self.skipped[name] = "요청 파일을 읽지 못함: %s (%s)" % (fname, e)
                 continue
-            card_path = os.path.join(path, "docs", "backlog", card_file)
+            card_path = os.path.join(src, "docs", "backlog", card_file)
             if not os.path.isfile(card_path):
                 self.skipped[name] = "요청 카드가 없다: %s" % card_file
                 continue
@@ -940,9 +1221,10 @@ class _Resident:
                 done = {}
             if isinstance(done, dict) and done.get("번호") == number:
                 continue
-            if not is_my_card(head.get("돈기계")):
+            if card_file in self.blocked.get(name, ()) or not is_my_card(head.get("돈기계")):
                 continue
-            if card_path in self.running or len(self.running) >= self.cap:
+            key = (name, card_file)
+            if key in self.running or len(self.running) >= self.cap:
                 continue
 
             def result(결과, 까닭="", **more):
@@ -998,33 +1280,35 @@ class _Resident:
                 print("요청 안 받음 — %s/%s: 요청 결과를 쓰지 못함" % (name, card_file))
                 continue
             print("요청 받음 — %s/%s: %s" % (name, card_file, kind))
-            self.handed.add(card_path)
+            self.handed.add(key)
             env = dict(os.environ, STOP_LOOP_DEVICE=this_machine())
-            self.running[card_path] = (name, subprocess.Popen([sys.executable, RUNNER, path, card_path, "--resume"], env=env),
-                                       {"file": card_file, "path": card_path})
+            self.running[key] = (name, subprocess.Popen([sys.executable, RUNNER, path, card_path, "--resume"], env=env),
+                                 {"file": card_file, "path": card_path})
 
-    def take(self, name, path, device):
-        """카드 하나를 집어 러너를 띄웠으면 True."""
-        cards, why = read_cards(path)
+    def take(self, name, path, src, device):
+        """카드 하나를 `src`(`source`)에서 집어 러너를 띄웠으면 True."""
+        cards, why = read_cards(src)
+        at = lambda keys: _at(src, name, keys)        # noqa: E731
+        blocked = _at(src, name, {(name, f) for f in self.blocked.get(name, ())})
         for c in cards:
-            if c["path"] in self.handed and c["path"] not in self.running and c["상태"] != "대기":
-                self.handed.discard(c["path"])
+            if _key(name, c) in self.handed and _key(name, c) not in self.running and c["상태"] != "대기":
+                self.handed.discard(_key(name, c))
         card, pr_why = None, {}
         if not why:
             opened = set()
             if any(c["상태"] == "검토" for c in cards):
                 opened, pr_why = open_prs(path, cards, _project_env(path))
-            card, why = pick_next(cards, self.handed | self.skipwheel, set(self.running), held(path), lists(path),
-                                  device=device, opened=opened, shared=shared_files(path))
+            card, why = pick_next(cards, at(self.handed | self.skipwheel) | blocked, at(self.running), held(path, src), lists(src),
+                                  device=device, opened=opened, shared=shared_files(src))
             if why == WAIT_PR and pr_why:
                 why = next(iter(pr_why.values()))
         again = False
         if card is None and not (why and why not in (None, "진행 카드 있어 건너뜀", OTHER_DEVICE, WAIT_PR)):
-            head = _head(path)
-            probe = self.handed | {p for p, h in self.probed.items() if h == head}
+            head = _head(src)
+            probe = at(self.handed | {k for k, h in self.probed.items() if h == head}) | blocked
             before = set(probe)
-            card = pick_rehandoff(path, cards, probe, set(self.running), device=device)
-            self.probed.update({p: head for p in probe - before})
+            card = pick_rehandoff(path, cards, probe, at(self.running), device=device)
+            self.probed.update({(name, os.path.basename(p)): head for p in probe - before})
             again = card is not None
             if again:
                 why = None
@@ -1032,12 +1316,13 @@ class _Resident:
             self.skipped[name] = why
             return False
         if card is None:
-            stale = [c["file"] for c in cards if c["path"] in self.handed and c["path"] not in self.running and c["상태"] == "대기"]
+            stale = [c["file"] for c in cards if _key(name, c) in self.handed and _key(name, c) not in self.running and c["상태"] == "대기"]
             if stale:
                 self.skipped[name] = "다시 넘기지 않음 — 러너가 상태를 바꾸지 않고 끝남: " + ", ".join(stale)
             return False
+        key = _key(name, card)
         if board.front_matter(card["path"]).get("상태", "") != ("보류" if again else "대기"):
-            self.skipwheel.add(card["path"])        # 그 사이 다른 배차가 집었다 — 띄우지 않는다
+            self.skipwheel.add(key)        # 그 사이 다른 배차가 집었다 — 띄우지 않는다
             return True
         if not check_account(path, card["path"]):
             self.dead.add(name)
@@ -1047,13 +1332,13 @@ class _Resident:
             n = _count(card) + 1
             if not _set_head(card["path"], 재인계=n):
                 print("재인계 안 함 — %s/%s: 재인계 횟수를 쓰지 못함" % (name, card["file"]))
-                self.skipwheel.add(card["path"])
+                self.skipwheel.add(key)
                 return True
             print("재인계 — %s/%s: 기준 가지가 고쳐짐, %d회째" % (name, card["file"], n))
-        self.handed.add(card["path"])
+        self.handed.add(key)
         args = [sys.executable, RUNNER, path, card["path"]] + (["--resume"] if again else [])
         env = dict(os.environ, STOP_LOOP_DEVICE=this_machine() or device)
-        self.running[card["path"]] = (name, subprocess.Popen(args, env=env), card)
+        self.running[key] = (name, subprocess.Popen(args, env=env), card)
         return True
 
     def run(self, wheels):
@@ -1125,13 +1410,14 @@ def main(argv=None, wheels=None):
         print("배차를 시작하지 않는다 — 프로젝트 목록을 읽지 못함: %s (%s)" % (list_path(), e))
         return 2
 
-    handed = set()       # 이번 배차가 넘긴 카드 경로 — 러너가 시작 전에 끝나 대기로 남아도 다시 안 넘긴다
-    running = {}         # 카드 경로 → (프로젝트 이름, 프로세스, 카드)
+    handed = set()       # 이번 배차가 넘긴 카드 열쇠(`_key`) — 러너가 시작 전에 끝나 대기로 남아도 다시 안 넘긴다
+    running = {}         # 카드 열쇠 → (프로젝트 이름, 프로세스, 카드)
     dead = set()         # 이번 배차에서 더 보지 않는 프로젝트(토큰 없음)
     skipped = {}         # 프로젝트 이름 → 마지막 까닭
     results = []
     shown = set()        # 이미 찍은 승인 거부·승격 실패 줄 — 같은 줄은 배차 한 번에 한 번
     paths = dict(projects)
+    srcs = {}            # 프로젝트 이름 → (`source` 의 자리, 일해도 되는가) — 처음과 그 프로젝트의 러너가 끝날 때마다 다시 정한다
     cap = max_parallel()   # 배차가 시작할 때 한 번 읽는다(경고도 한 번)
     while True:
         for key, (name, proc, card) in list(running.items()):
@@ -1140,29 +1426,42 @@ def main(argv=None, wheels=None):
                 del running[key]
                 status = board.front_matter(card["path"]).get("상태", "")
                 results.append((name, card["file"], status, rc))
-                backlog.tidy(paths[name], 실행=True)     # 병합된 카드를 완료로, 끝 보고 방아쇠(E-2 F-6)
-                endreport.auto(paths[name])
+                src = srcs.pop(name, (None,))[0]
+                backlog.tidy(paths[name], 실행=True, src=src)     # 병합된 카드를 완료로, 끝 보고 방아쇠(E-2 F-6)
+                endreport.auto(paths[name], src=src)
         for name, path in projects:
             if len(running) >= cap:
                 break
             if name in dead:
                 continue
-            for line in promote(path, name):
+            if name not in srcs:
+                src, whys, live, blocked = source(path, keep={f for n, f in running if n == name})
+                srcs[name] = (src, live, blocked)
+                if whys:
+                    skipped[name] = " · ".join(whys)
+            src, live, blocked = srcs[name]
+            barred = _at(src, name, {(name, f) for f in blocked})
+            if not live:
+                continue
+            at = lambda keys: _at(src, name, keys)    # noqa: E731
+            for line in promote(path, name, src, blocked):
                 if line not in shown:
                     shown.add(line)
                     print(line)
-            cards, why = read_cards(path)
+            cards, why = read_cards(src)
             card = None
             if not why:
-                for line in prereq_notes(name, cards, lists(path)):
+                for line in prereq_notes(name, cards, lists(src)):
                     if line not in shown:
                         shown.add(line)
                         print(line)
-                card, why = pick_next(cards, handed, set(running), held(path), lists(path),
-                                      device=devices.get(name, ""), shared=shared_files(path))
+                card, why = pick_next(cards, at(handed) | barred, at(running), held(path, src), lists(src),
+                                      device=devices.get(name, ""), shared=shared_files(src))
             again = False
             if card is None and not (why and why not in (None, "진행 카드 있어 건너뜀", OTHER_DEVICE, WAIT_PR)):
-                card = pick_rehandoff(path, cards, handed, set(running), device=devices.get(name, ""))
+                probe = at(handed) | barred
+                card = pick_rehandoff(path, cards, probe, at(running), device=devices.get(name, ""))
+                handed |= {(name, os.path.basename(p)) for p in probe - barred}
                 again = card is not None
                 if again:
                     why = None
@@ -1182,10 +1481,10 @@ def main(argv=None, wheels=None):
                     print("재인계 안 함 — %s/%s: 재인계 횟수를 쓰지 못함" % (name, card["file"]))
                     continue
                 print("재인계 — %s/%s: 기준 가지가 고쳐짐, %d회째" % (name, card["file"], n))
-            handed.add(card["path"])
+            handed.add(_key(name, card))
             args = [sys.executable, RUNNER, path, card["path"]] + (["--resume"] if again else [])
             env = dict(os.environ, STOP_LOOP_DEVICE=this_machine() or devices.get(name, ""))     # 러너가 머리말에 돈 기계로 쓴다
-            running[card["path"]] = (name, subprocess.Popen(args, env=env), card)
+            running[_key(name, card)] = (name, subprocess.Popen(args, env=env), card)
         if not running:
             break
         time.sleep(POLL)
@@ -1195,4 +1494,5 @@ def main(argv=None, wheels=None):
 
 if __name__ == "__main__":
     runner.CARD_PUSH_DIR = os.path.expanduser("~/.stop-loop/card-push")   # 명령으로 띄울 때만 켠다
+    runner.MIRROR_DIR = os.path.expanduser("~/.stop-loop/dispatch-mirror")
     sys.exit(main(sys.argv[1:]))
