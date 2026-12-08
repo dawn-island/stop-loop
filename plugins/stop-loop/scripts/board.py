@@ -3057,7 +3057,9 @@ def _테일스케일(args, 시간):
     if not cli:
         return None
     try:
-        r = subprocess.run([cli, *args], capture_output=True, encoding="utf-8", errors="replace", timeout=시간, stdin=subprocess.DEVNULL)
+        # 앱에 든 실행 파일(/Applications/Tailscale.app/…)은 터미널 밖(로그인 자동 실행)에서 이 값이 없으면 CLI 로 돌지 않고 「GUI failed to start」를 종료 코드 0 으로 낸다
+        r = subprocess.run([cli, *args], capture_output=True, encoding="utf-8", errors="replace", timeout=시간, stdin=subprocess.DEVNULL,
+                           env=dict(os.environ, TAILSCALE_BE_CLI="1"))
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 else None
@@ -3193,18 +3195,18 @@ def _글(v, 없어도=False):
     return isinstance(v, str) and len(v) <= 기기값_글_상한
 
 
-def _수(v, 없어도=True):
+def _수_꼴(v, 없어도=True):
     if v is None and 없어도:
         return True
     return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10 ** 9
 
 
-_몫_꼴 = {"경로": _글, "가지": _글, "앞섬": _수, "뒤처짐": _수, "추적때": lambda v: _글(v, True), "고친": _수, "새": _수,
-        "올리지않은가지": _수, "작업폴더": _수, "까닭": _글,
+_몫_꼴 = {"경로": _글, "가지": _글, "앞섬": _수_꼴, "뒤처짐": _수_꼴, "추적때": lambda v: _글(v, True), "고친": _수_꼴, "새": _수_꼴,
+        "올리지않은가지": _수_꼴, "작업폴더": _수_꼴, "까닭": _글,
         "고친경로": lambda v: isinstance(v, list) and len(v) <= 기기값_목록_상한 and all(_글(x) for x in v),
         "가지들": lambda v: isinstance(v, list) and len(v) <= 기기값_목록_상한 and all(
-            isinstance(g, dict) and _글(g.get("이름")) and _수(g.get("앞섬")) and isinstance(g.get("원격에", False), bool) for g in v)}
-_배차_꼴 = {"상태": _글, "때": _글, "바퀴": _수, "판바뀜": _글,
+            isinstance(g, dict) and _글(g.get("이름")) and _수_꼴(g.get("앞섬")) and isinstance(g.get("원격에", False), bool) for g in v)}
+_배차_꼴 = {"상태": _글, "때": _글, "바퀴": _수_꼴, "판바뀜": _글,
           "건너뜀": lambda v: isinstance(v, dict) and len(v) <= 기기값_목록_상한 and all(_글(k) and _글(x) for k, x in v.items())}
 
 
