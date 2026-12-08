@@ -1,7 +1,7 @@
 # 플러그인 판
 
-- 판: 0.35.1
-- 정본 커밋: a0197f8dbbbbcef8c8d39d23b5f7944059fb577a
+- 판: 0.36.0
+- 정본 커밋: 9f42ffe3a4515ca4410b946cb9cd2776a6fbf991
 - 만든 날짜: 2026-12-09
 
 ## 담은 것
@@ -23,6 +23,7 @@
 - `scripts/featuremap_check.py`
 - `scripts/ledger.py`
 - `scripts/machine_state.py`
+- `scripts/planmap.py`
 - `scripts/report_workflow.py`
 - `scripts/runcost.py`
 - `scripts/runner.py`

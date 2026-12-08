@@ -56,6 +56,9 @@ import threading
 import time
 import urllib.parse
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import planmap  # noqa: E402 — 같은 폴더의 표준 라이브러리만 쓰는 순수 해석기(시나리오 문서·외부 대장). 공개 플러그인에도 함께 싣는다
+
 # 엔진 상태(`stoploop.py` 의 STATES)와 1대1이고, 맨 앞 「아이디어」만 그 앞에 있다 —
 # 승격 전이라 러너가 집어가지 않는다(`CLAUDE.md` §5, 기록 34 정정).
 COLUMNS = ["아이디어", "대기", "진행", "검토", "보류", "완료"]
@@ -151,7 +154,7 @@ def elapsed(시작, 누적="", 상태="진행"):
 
 # 화면 이름 표 — 사이드바·제목·명령 팔레트·돌아가기 고리·빈 문구가 모두 여기서 읽는다(ISSUE-ui-11-terms-2026-11-23).
 # 그리는 함수가 부를 때마다 읽는다. 주소(`/`·`/timeline`·`/signals`)와 읽는 열쇠는 이 표와 무관하다.
-# 맨 위 메뉴의 다섯 화면(2026-12-09, 승인된 목업): home·map·work·todo·wf. 아직 다시 만들지 않은 map·work·wf 는 가장 가까운 화면(기능 진척·카드 목록·회고)으로 잇는다.
+# 맨 위 메뉴의 다섯 화면(2026-12-09, 승인된 목업): home(`/`)·map(`/map`)·work(`/work`)·todo(`/todo`)·wf(`/workflow`). 옛 화면 주소는 그대로 열린다.
 화면이름 = {"home": "전체 현황", "search": "검색", "timeline": "타임라인", "usage": "사용량·품질", "retro": "워크플로우 회고", "improve": "개선 후보",
          "todo": "내 할 일", "board": "보드", "cards": "카드 목록", "features": "기능 진척", "graph": "연관 지도", "scenario": "시나리오 상세",
          "map": "프로젝트 지도", "work": "작업", "wf": "워크플로우 개선"}
@@ -1985,7 +1988,7 @@ PALETTE = """<div id="palette" hidden><div id="pbox"><div id="prow"><input id="p
       if (mine && hit('대기로 올리기…')) cmds.push(['대기로 올리기…', mine['href'], '아이디어 카드']);
     }
     var NM = @@NAMES@@;
-    var screens = [[NM['home'], '/'], [NM['todo'], '/todo'], [NM['search'], '/search'], [NM['timeline'], '/timeline'], [NM['usage'], '/signals'], [NM['retro'], '/retro'], [NM['cards'], '/cards?보기=진행']]
+    var screens = [[NM['home'], '/'], [NM['map'], '/map'], [NM['work'], '/work'], [NM['todo'], '/todo'], [NM['wf'], '/workflow'], [NM['search'], '/search'], [NM['timeline'], '/timeline'], [NM['usage'], '/signals'], [NM['retro'], '/retro'], [NM['cards'], '/cards?보기=진행']]
       .concat(proj.map(function (p) { return [p['name'] + ' ' + NM['board'], p['href']]; }))
       .concat(proj.map(function (p) { return [NM['improve'] + ' — ' + p['name'], '/p/' + encodeURIComponent(p['name']) + '/improve']; }))
       .concat(proj.map(function (p) { return [NM['features'] + ' — ' + p['name'], '/p/' + encodeURIComponent(p['name']) + '/features']; }))
@@ -3721,6 +3724,10 @@ def 데우기(items):
     프로젝트마다 홈·프로젝트 보드의 git 재료·시나리오·원격 카드 글, 비용·품질과 회고의 기본 기간, 최근 `뒤_보관_초` 안에 요청된 화면 자료."""
     for item in items:
         try:
+            _뒤_맡기기(("지도", os.path.abspath(item["path"])), *지도_길(item["path"]))     # 지도·작업 화면이 함께 쓴다 — 문서만 읽어 가볍다
+        except Exception:                            # noqa: BLE001
+            pass
+        try:
             시나리오들(item["path"])
             그림 = REMOTE.get(os.path.abspath(item["path"])) or {}
             if 그림.get("끝") and not 그림.get("없음"):
@@ -4404,16 +4411,17 @@ def render_shell(items, rows, turns, path):
 
 
 def _다섯_고리(path, 정할수=None, 지도프로젝트=None):
-    """맨 위 메뉴 — 다섯 화면(전체 현황·프로젝트 지도·작업·내 할 일·워크플로우 개선) 고리 목록. 아직 다시 만들지 않은 셋은 가장 가까운 화면으로 잇는다:
-    프로젝트 지도는 그 프로젝트(없으면 보는 목록 첫 프로젝트)의 기능 진척, 작업은 카드 목록의 진행 보기, 워크플로우 개선은 워크플로우 회고.
+    """맨 위 메뉴 — 다섯 화면(전체 현황·프로젝트 지도·작업·내 할 일·워크플로우 개선) 고리 목록.
+    프로젝트 지도는 그 프로젝트(없으면 보는 목록 첫 프로젝트, 그것도 없으면 고르지 않은 지도)를 연다.
+    옛 화면(카드 목록·회고)은 주소가 그대로 살아 있고, 그 화면을 보는 동안 그 화면을 요약한 새 고리에 현재 표시가 붙는다.
     `정할수` 가 None 이면 내 할 일 배지를 달지 않는다(최소 사이드바)."""
     이름 = 화면이름
-    지도 = _주소(지도프로젝트) + "features" if 지도프로젝트 else "/"
+    지도 = "/map?p=" + urllib.parse.quote(지도프로젝트, safe="") if 지도프로젝트 else "/map"
     배지 = "" if 정할수 is None else str(정할수)
-    return [_사이드바_고리("/", 이름["home"], path == "/"), _사이드바_고리(지도, 이름["map"], False),
-            _사이드바_고리("/cards?보기=진행", 이름["work"], path == "/cards"),
+    return [_사이드바_고리("/", 이름["home"], path == "/"), _사이드바_고리(지도, 이름["map"], path == "/map"),
+            _사이드바_고리("/work", 이름["work"], path in ("/work", "/cards")),
             _사이드바_고리("/todo", 이름["todo"], path == "/todo", 배지, bool(정할수)),
-            _사이드바_고리("/retro", 이름["wf"], path == "/retro")]
+            _사이드바_고리("/workflow", 이름["wf"], path in ("/workflow", "/retro"))]
 
 
 def 최소_사이드바(path):
@@ -9936,6 +9944,1283 @@ def improve_all_page(items):
 
 
 # ── 보드가 파일을 쓰는 단 하나의 길 — 개선 거리를 카드로 (ISSUE-sc02-e18-make-card-2026-11-20) ──
+# ── 다섯 화면 가운데 셋: 프로젝트 지도 · 작업 · 워크플로우 개선 (2026-12-09, 승인된 목업) ──
+# 셋 다 보는 화면이다 — 새 쓰기 길·단추가 없다. 화면 요청은 하위 프로세스를 띄우지 않는다: git 이 필요한 재료(원격 끝의 시나리오 문서·
+# 외부 대장, 카드 이력의 멈춤 기록, 회고)는 뒤 계산(`뒤값`)에서 읽고, 요청은 그 값과 카드 목록(`project_row`·`_읽기`)만 쓴다.
+# 시나리오 문서는 `planmap` 으로 읽는다 — 옛 해석기 `_시나리오_풀기` 는 이름·상태만 빌린다(다른 시나리오 요소를 같은 시나리오 것으로 읽는 버릇이 있다).
+_셋_CSS = """<style>
+.chips2 { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:0 0 14px; }
+.chips2 .lb { font-size:12px; color:var(--dim); margin-right:4px; }
+.chip2 { display:inline-flex; align-items:center; min-height:30px; padding:0 12px; border:1px solid var(--line); border-radius:var(--r-pill);
+  background:var(--panel); color:var(--ink2); font-size:12px; text-decoration:none; overflow-wrap:anywhere; }
+.chip2:hover { text-decoration:none; border-color:var(--dim); }
+.chip2[aria-current="page"] { background:var(--fg); border-color:var(--fg); color:var(--bg); }
+.sg-hint { margin:0 0 12px; font-size:12px; color:var(--dim); }
+.mapwrap { overflow-x:auto; max-width:100%; padding:12px 14px; }
+.mapwrap svg { display:block; max-width:none; font-family:var(--sans); }
+.mapwrap svg a:focus { outline:none; } .mapwrap svg a:focus .bx { stroke:var(--blue); stroke-width:3; }
+svg .bx { fill:var(--panel); stroke:var(--fg); stroke-width:1.3; }
+svg .bx.on { stroke:var(--blue); stroke-width:3; }
+svg .bx.sm { stroke:var(--line); }
+svg .k-사람 { stroke-dasharray:5 3; } svg .k-없음 { stroke-dasharray:1.5 3; }
+svg .t1 { font-size:12px; font-weight:700; fill:var(--fg); } svg .t2 { font-size:13px; font-weight:600; fill:var(--fg); }
+svg .t3 { font-size:11.5px; fill:var(--ink2); } svg .t4 { font-size:11px; fill:var(--dim); } svg .t5 { font-size:11px; fill:var(--blue); }
+svg .lane { font-size:11px; font-weight:600; fill:var(--dim); letter-spacing:.04em; }
+svg .trk { fill:var(--soft); }
+svg .c-done, .sw.c-done { fill:var(--teal); background:var(--teal); } svg .c-run, .sw.c-run { fill:var(--blue); background:var(--blue); }
+svg .c-wait, .sw.c-wait { fill:var(--gray); background:var(--gray); opacity:.55; }
+svg .c-stop, .sw.c-stop { fill:var(--orange); background:var(--orange); } svg .c-hold, .sw.c-hold { fill:var(--ochre); background:var(--ochre); }
+svg .c-left, .sw.c-left { fill:var(--line); background:var(--line); }
+svg .e1 { stroke:var(--fg); stroke-width:1.6; fill:none; opacity:.7; } svg .e0 { stroke-dasharray:6 4; }
+svg .ah { fill:var(--fg); opacity:.7; } svg .guess { opacity:.28; }
+svg .e2 { stroke:var(--dim); stroke-width:1; fill:none; } svg .dot2 { fill:var(--dim); } svg .lb2 { paint-order:stroke; stroke:var(--panel); stroke-width:3px; }
+.sw { display:inline-block; width:12px; height:12px; border-radius:2px; vertical-align:-1px; }
+.legend2 { display:flex; flex-wrap:wrap; gap:6px 16px; padding:10px 18px; font-size:12px; color:var(--dim); border-top:1px solid var(--line2); align-items:center; }
+.legend2 span { display:inline-flex; align-items:center; gap:6px; }
+.legend2 svg { display:inline-block; }
+.note2 { margin:0; padding:10px 18px; font-size:13px; color:var(--ink2); border-top:1px solid var(--line2); overflow-wrap:anywhere; }
+.note2.warn { color:var(--orange); }
+.rows2 { list-style:none; margin:0; padding:0; }
+.r2 { display:grid; grid-template-columns:minmax(0, 1fr) auto; gap:4px 14px; align-items:center; padding:10px 18px; border-top:1px solid var(--line2); font-size:13px; min-width:0; }
+.r2:first-child { border-top:0; }
+.r2 .t { min-width:0; overflow-wrap:anywhere; } .r2 .t small { display:block; color:var(--dim); font-size:12px; }
+.r2 .w { font-size:12px; color:var(--dim); text-align:right; overflow-wrap:anywhere; }
+.pj2 { font:600 12px var(--mono); color:var(--dim); margin-right:6px; }
+.runs2 { display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap:10px; padding:12px 14px; }
+.run2 { border:1px solid var(--line); border-left:4px solid var(--blue); border-radius:var(--r-card); padding:10px 12px; display:flex; flex-direction:column; gap:6px; min-width:0; }
+.run2.over { border-left-color:var(--orange); }
+.run2 .t { font-weight:600; font-size:14px; overflow-wrap:anywhere; }
+.meta2 { display:flex; flex-wrap:wrap; gap:2px 12px; font-size:12px; color:var(--dim); } .meta2 b { color:var(--fg); font-weight:600; }
+.steps2 { display:grid; grid-template-columns:repeat(13, 1fr); gap:2px; }
+.steps2 i { height:7px; background:var(--soft); } .steps2 i.d { background:var(--teal); } .steps2 i.now { background:var(--blue); }
+.tbar2 { position:relative; height:8px; background:var(--soft); border-radius:3px; }
+.tbar2 i { position:absolute; left:0; top:0; bottom:0; background:var(--blue); border-radius:3px; } .tbar2 i.over { background:var(--orange); }
+.tbar2 u { position:absolute; top:-3px; bottom:-3px; width:2px; background:var(--fg); }
+.why2 { font-size:12px; color:var(--ink2); } .why2.over { color:var(--orange); font-weight:600; }
+.wk { display:grid; grid-template-columns:minmax(0, 1.2fr) minmax(0, 2fr) auto; gap:4px 14px; align-items:center; padding:10px 18px; border-top:1px solid var(--line2); font-size:13px; }
+.wk:first-child { border-top:0; }
+.wk .nm { font-weight:600; overflow-wrap:anywhere; } .wk .nm small { display:block; font-weight:400; color:var(--dim); font-size:12px; }
+.wbars { display:flex; align-items:flex-end; gap:4px; height:52px; }
+.wbars span { display:flex; flex-direction:column; align-items:center; justify-content:flex-end; gap:1px; flex:1 1 0; height:100%; font-size:10px; color:var(--dim); }
+.wbars i { display:block; width:100%; max-width:28px; background:var(--orange); border-radius:2px 2px 0 0; min-height:1px; }
+.wbars i.z { background:var(--line); } .wbars i.now { background:var(--orange); opacity:.45; }
+.hb { display:grid; grid-template-columns:minmax(0, 120px) minmax(0, 1fr) 40px; gap:4px 12px; align-items:center; padding:7px 18px; font-size:13px; }
+.hb .tr { height:10px; background:var(--soft); border-radius:3px; overflow:hidden; } .hb .tr i { display:block; height:100%; background:var(--orange); }
+.hb b { font:600 13px var(--mono); text-align:right; }
+.tiles2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap:10px; margin:0 0 20px; }
+.tile2 { background:var(--panel); border:1px solid var(--line); border-top:4px solid var(--gray); border-radius:var(--r-card); padding:10px 12px; display:flex; flex-direction:column; gap:2px; min-width:0; }
+.tile2.bad { border-top-color:var(--orange); } .tile2.good { border-top-color:var(--teal); } .tile2.mid { border-top-color:var(--ochre); }
+.tile2 .l { font-size:12px; color:var(--dim); } .tile2 .v { font:600 22px var(--mono); line-height:1.25; } .tile2 .j { font-size:12px; color:var(--ink2); overflow-wrap:anywhere; }
+.ef2 { display:grid; grid-template-columns:92px minmax(0, 1.6fr) minmax(0, 1.2fr); gap:4px 14px; align-items:start; padding:10px 18px; border-top:1px solid var(--line2); font-size:13px; }
+.ef2:first-child { border-top:0; } .ef2 .d { font:12px var(--mono); color:var(--dim); } .ef2 .w, .ef2 .r { overflow-wrap:anywhere; } .ef2 .r small { display:block; color:var(--dim); font-size:12px; }
+@media (max-width:700px) {
+  .r2 { grid-template-columns:minmax(0, 1fr); } .r2 .w { text-align:left; }
+  .wk { grid-template-columns:minmax(0, 1fr); } .ef2 { grid-template-columns:minmax(0, 1fr); }
+  .hb { grid-template-columns:minmax(0, 96px) minmax(0, 1fr) 36px; padding:7px 14px; }
+}
+</style>"""
+
+
+def _셋_틀(제목키, 질문, 답, sub, body, 오류="", refresh=0):
+    """세 화면이 함께 쓰는 틀 — 전체 현황과 같은 `HOME_TEMPLATE` 에 세 화면의 CSS 를 더한다."""
+    return HOME_TEMPLATE % {"refresh": 새로고침(refresh) + _셋_CSS, "title": html.escape(화면이름[제목키]), "question": html.escape(질문),
+                            "err": '<p class="why">%s</p>' % html.escape(오류) if 오류 else "", "answer": html.escape(답), "sub": sub, "body": body}
+
+
+def _글폭(글, 크기):
+    """SVG 글자 폭 어림 — 한글·넓은 글자는 크기만큼, 좁은 글자는 6할."""
+    return sum(크기 * (0.6 if ord(ch) < 0x1100 else 1.0) for ch in 글)
+
+
+def _자름(글, 폭, 크기):
+    """`폭`(px) 안에 들게 끝을 「…」로 자른다."""
+    글 = 글 or ""
+    if _글폭(글, 크기) <= 폭:
+        return 글
+    out = ""
+    for ch in 글:
+        if _글폭(out + ch + "…", 크기) > 폭:
+            break
+        out += ch
+    return out + "…"
+
+
+def _두줄(글, 폭, 크기):
+    """`폭` 안에서 두 줄로 나눈다 — 둘째 줄이 넘치면 「…」."""
+    글 = 글 or ""
+    if _글폭(글, 크기) <= 폭:
+        return [글]
+    첫 = ""
+    for ch in 글:
+        if _글폭(첫 + ch, 크기) > 폭:
+            break
+        첫 += ch
+    return [첫, _자름(글[len(첫):].lstrip(), 폭, 크기)]
+
+
+def _층(노드들, 선들):
+    """노드 차례와 `(앞, 뒤)` 선 → `{노드: 층}` — 앞선 것이 없으면 0, 있으면 가장 긴 앞 길이. 고리는 먼저 본 쪽을 앞에 두고 끊는다."""
+    앞들 = {n: [] for n in 노드들}
+    for a, z in 선들:
+        if a in 앞들 and z in 앞들 and a != z and a not in 앞들[z]:
+            앞들[z].append(a)
+    층, 도는중 = {}, set()
+
+    def 깊이(n):
+        if n in 층:
+            return 층[n]
+        if n in 도는중:
+            return -1
+        도는중.add(n)
+        d = 1 + max([깊이(a) for a in 앞들[n]] + [-1])
+        도는중.discard(n)
+        층[n] = max(d, 0)
+        return 층[n]
+    for n in 노드들:
+        깊이(n)
+    return 층
+
+
+def _배치(노드들, 층, 높이, 폭, 사이x=56, 사이y=14, 머리=22, 여백=14, 줄_상한=4):
+    """층마다 한 열 — `{노드: (x, y)}`, 그림 `(전체 폭, 전체 높이)`, 열마다 머리 글(층의 첫 열만 「먼저」·「n번째」, 이어진 열은 빈 글).
+    열 안은 노드 차례 그대로 위에서 아래로 쌓고, 한 층이 `줄_상한` 개를 넘으면 옆 열로 이어 쌓는다 — 선행이 적힌 곳이 없어도 한 줄로 길게 늘어지지 않게."""
+    층별 = {}
+    for n in 노드들:
+        층별.setdefault(층[n], []).append(n)
+    열들 = []
+    for k in sorted(층별):
+        xs = 층별[k]
+        for j in range(0, len(xs), 줄_상한):
+            열들.append(((("먼저" if k == 0 else "%d번째" % (k + 1)) if j == 0 else ""), xs[j:j + 줄_상한]))
+    자리, 바닥 = {}, 0
+    for i, (_, xs) in enumerate(열들):
+        y = 여백 + 머리
+        for n in xs:
+            자리[n] = (여백 + i * (폭 + 사이x), y)
+            y += 높이(n) + 사이y
+        바닥 = max(바닥, y)
+    return 자리, (여백 * 2 + max(1, len(열들)) * (폭 + 사이x) - 사이x, 바닥 + 여백 - 사이y), [글 for 글, _ in 열들]
+
+
+def _선_그림(자리, 높이, 폭, 선들):
+    """`(앞, 뒤, 겹침인가, 추정인가)` 선들의 SVG — 길은 `_잇는_길`, 끝에 작은 화살촉. 같은 뜻에 같은 모양 하나:
+    실선 = 꼭 먼저 끝나야 함, 점선 = 같은 파일을 고쳐 차례만 지킴(겹침), 옅은 색 = 문서에 없어 추정한 관계.
+    다른 상자를 가로지르는 선은 부르는 쪽이 미리 걸러 꼬리표로 돌린다(`_선_가르기`)."""
+    out = []
+    for a, z, 겹, 추정 in 선들:
+        if a not in 자리 or z not in 자리:
+            continue
+        d, _, _, x2, y2, 쪽 = _잇는_길(자리, 높이, 폭, a, z)
+        cls = "e1" + (" e0" if 겹 else "") + (" guess" if 추정 else "")
+        out.append('<path class="%s" d="%s"/>' % (cls, d))
+        out.append('<polygon class="ah%s" points="%.1f,%.1f %.1f,%.1f %.1f,%.1f"/>' % (" guess" if 추정 else "", x2, y2, x2 - 8 * 쪽, y2 - 4, x2 - 8 * 쪽, y2 + 4))
+    return "".join(out)
+
+
+def 곡선_점들(d, n=48):
+    """`M x y C x y x y x y` 꼴 길을 `n` 토막으로 나눈 점들."""
+    v = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", d)]
+    (x0, y0, x1, y1, x2, y2, x3, y3) = v[:8]
+    out = []
+    for k in range(n + 1):
+        t = k / n
+        u = 1 - t
+        out.append((u ** 3 * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t ** 3 * x3, u ** 3 * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t ** 3 * y3))
+    return out
+
+
+def 선이_가로지름(d, 자리, 높이, 폭, 끝들):
+    """길 `d` 가 `끝들`(두 끝 상자) 밖의 어떤 상자 사각형 안으로 들어가는가."""
+    점들 = 곡선_점들(d)
+    for n, (x, y) in 자리.items():
+        if n in 끝들:
+            continue
+        h = 높이(n)
+        if any(x + 1 < px < x + 폭 - 1 and y + 1 < py < y + h - 1 for px, py in 점들):
+            return True
+    return False
+
+
+def _선_가르기(선들, 자리, 높이, 폭, 그려도=lambda x: True):
+    """`(그릴 선, 꼬리표로 돌릴 선)` — 선마다 `(앞, 뒤, …)` 의 앞 둘이 두 끝이다. `그려도` 가 거짓이거나 길이 다른 상자를 가로지르면 꼬리표로."""
+    그릴, 못 = [], []
+    for x in 선들:
+        a, z = x[0], x[1]
+        if a not in 자리 or z not in 자리:
+            continue
+        if 그려도(x) and not 선이_가로지름(_잇는_길(자리, 높이, 폭, a, z)[0], 자리, 높이, 폭, {a, z}):
+            그릴.append(x)
+        else:
+            못.append(x)
+    return 그릴, 못
+
+
+def _꼬리표_그림(x, y, 폭, 꼬리표들):
+    """상자 아래 줄의 꼬리표 — `[(글, 주소, 설명)]` 를 왼쪽부터 늘어놓고, 넘치면 「외 n」. 꼬리표마다 그 상자로 가는 고리."""
+    esc = html.escape
+    out, 왼 = [], x
+    for i, (글, 고리, 설명) in enumerate(꼬리표들):
+        w = _글폭(글, 11) + 10
+        if 왼 + w > x + 폭 - (40 if i < len(꼬리표들) - 1 else 0):
+            out.append('<text class="t4" x="%.1f" y="%d">외 %d</text>' % (왼, y, len(꼬리표들) - i))
+            break
+        out.append('<a href="%s"><title>%s</title><text class="t5" x="%.1f" y="%d">%s</text></a>' % (esc(고리, quote=True), esc(설명), 왼, y, esc(글)))
+        왼 += w
+    return "".join(out)
+
+
+def _선_범례():
+    """요소 지도의 선 범례 — 앞의 둘은 요소 표에 적힌 것, 옅은 선만 카드 머리말 `선행:` 에만 있어 추정한 것."""
+    선 = lambda cls: '<svg width="34" height="10" aria-hidden="true"><line x1="0" y1="5" x2="34" y2="5" class="%s"/></svg>' % cls  # noqa: E731
+    return ('<span>%s 앞 요소가 먼저 끝나야 함(요소 표)</span><span>%s 같은 파일을 고쳐 차례만 지킴(요소 표의 겹침)</span>'
+            '<span>%s 문서에 없어 추정 — 카드 머리말 선행에만 있음</span>'
+            % (선("e1"), 선("e1 e0"), 선("e1 guess")))
+
+
+# 요소 상태의 갈래 — 색 띠 하나에 글 하나. 색만으로 뜻을 전하지 않게 상자·줄마다 글도 쓴다.
+_요소_갈래 = {"완료": "c-done", "끝": "c-done", "진행": "c-run", "검토": "c-run", "대기": "c-wait", "멈춤": "c-stop", "외부 답 기다림": "c-stop",
+          "보류": "c-hold", "아이디어": "c-left", "카드 없음": "c-left", "사람이 할 일 남음": "c-left", "카드 없는 일 남음": "c-left",
+          "남음": "c-left", "없어짐": "c-left"}
+_막대_차례 = (("c-done", "완료"), ("c-run", "진행"), ("c-wait", "대기"), ("c-stop", "막힘"), ("c-hold", "보류"), ("c-left", "남음"))
+# 시나리오 판정 — 위에서 먼저 맞는 것(`지도_모양`). 이 차례가 곧 「바로 가기」 차례다.
+_지도_판정_클래스 = {"완료": "st-ok", "완료 선언 대기": "st-ok", "막힘": "st-stop", "초안 — 승인 전": "st-rest", "미룸·밖의 답 기다림": "st-warn",
+               "진행": "st-warn", "카드가 아직 없음": "st-rest", "카드 밖 일 남음": "st-warn", "시작 전": "st-rest"}
+_지도_판정_색 = {"완료": "c-done", "완료 선언 대기": "c-done", "막힘": "c-stop", "초안 — 승인 전": "c-left", "미룸·밖의 답 기다림": "c-hold",
+             "진행": "c-run", "카드가 아직 없음": "c-left", "카드 밖 일 남음": "c-hold", "시작 전": "c-left"}
+_지도_판정_글 = (("진행", "%d개 진행 중"), ("막힘", "%d개 막힘"), ("초안 — 승인 전", "%d개는 초안(승인 전)"), ("미룸·밖의 답 기다림", "%d개는 미룸·밖의 답 기다림"),
+             ("카드가 아직 없음", "%d개는 카드가 아직 없음"), ("카드 밖 일 남음", "%d개는 카드 밖 일만 남음"), ("시작 전", "%d개 시작 전"))
+
+
+def _지도_글들_읽기(project):
+    """뒤 계산 — 원격 끝(거울에서 읽는 프로젝트)이나 작업 사본의 `docs/plan/SC-*.md` 와 `docs/plan/외부.md` 글.
+    `{"출처": 글, "글": {파일 이름: 글 또는 None}, "외부": 글 또는 None}`. 거울을 못 읽으면 OSError."""
+    pic = REMOTE.get(os.path.abspath(project)) or {}
+    mirror = _거울_경로(project)
+    if pic.get("끝") and not pic.get("없음") and os.path.isdir(mirror):
+        r = subprocess.run(["git", "-C", mirror, "-c", "core.quotepath=false", "ls-tree", "-z", "--name-only", pic["끝"], "--", "docs/plan/"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise OSError("거울에서 계획 폴더를 읽지 못했다")
+        names = sorted(os.path.basename(x) for x in r.stdout.split("\0") if x)
+        sc = [n for n in names if _시나리오이름.match(n)]
+        열쇠 = ["%s:docs/plan/%s" % (pic["끝"], n) for n in sc + (["외부.md"] if "외부.md" in names else [])]
+        글들 = _묶음_읽기(mirror, 열쇠)
+        return {"출처": "원격 끝 %s" % pic["끝"][:7], "글": {n: 글들.get("%s:docs/plan/%s" % (pic["끝"], n)) for n in sc},
+                "외부": 글들.get("%s:docs/plan/외부.md" % pic["끝"]) if "외부.md" in names else None}
+    plan = os.path.join(project, "docs", "plan")
+    out = {"출처": "이 기기 작업 사본", "글": {}, "외부": None}
+    for path in sorted(glob.glob(os.path.join(plan, "SC-*.md"))):
+        n = os.path.basename(path)
+        if not _시나리오이름.match(n) or not 폴더_안(plan, path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                out["글"][n] = f.read()
+        except (OSError, UnicodeDecodeError):
+            out["글"][n] = None
+    try:
+        if 폴더_안(plan, os.path.join(plan, "외부.md")):
+            with open(os.path.join(plan, "외부.md"), encoding="utf-8") as f:
+                out["외부"] = f.read()
+    except (OSError, UnicodeDecodeError):
+        pass
+    return out
+
+
+def 지도_자료_계산(project):
+    """`_지도_글들_읽기` 를 풀어 둔 것 — `{"출처", "시나리오": [{번호, 이름, 상태, file, 오류, 행위자, 외부, 선행 시나리오, 요소}], "대장": [줄] 또는 None}`.
+    요소는 `planmap.scenario` 의 요소 그대로다. 이름·상태는 옛 해석기(`_시나리오_풀기`)에서 빌린다."""
+    글들 = _지도_글들_읽기(project)
+    out = []
+    for n, 글 in sorted(글들["글"].items()):
+        s = _시나리오_빈것(_시나리오이름.match(n).group(1), n)
+        if 글 is None:
+            out.append({"번호": s["번호"], "이름": "", "상태": "상태 모름", "file": n, "오류": "시나리오 파일을 읽지 못했다",
+                        "행위자": [], "외부": [], "선행 시나리오": [], "요소": []})
+            continue
+        _시나리오_풀기(s, 글.splitlines())
+        p = planmap.scenario(글)
+        out.append({"번호": s["번호"], "이름": _취소선_뺌(s["이름"]), "상태": s["상태"], "file": n, "오류": "", **p})   # 지운 글(`~~…~~`)은 보이지 않는다
+    return {"출처": 글들["출처"], "시나리오": out, "대장": planmap.ledger(글들["외부"]) if 글들["외부"] is not None else None}
+
+
+def 지도_길(project):
+    """지도 자료의 `(판 함수, 계산)` — 요청과 데우기가 같은 것을 쓴다. 판은 원격 끝(거울에서 읽으면 그것만 — `_판` 의 해시 자리가 빈 글),
+    작업 사본에서 읽으면 참조 해시와 작업 사본 파일들(`_파일판` — 계획 폴더가 든다)."""
+    def 판():
+        v = _판(project)
+        return None if v is None else (v, "" if v[1] == "" else _파일판(project))
+    return 판, lambda: 지도_자료_계산(project)
+
+
+def 지도_자료(project, 기다림=None):
+    """`(자료, 낡음)` — 뒤 계산에 올린 `지도_자료_계산`. 처음이면 `계산중`."""
+    return 뒤값(("지도", os.path.abspath(project)), *지도_길(project), 기다림)
+
+
+def _요소_상태(e, 카드들):
+    """요소 하나의 상태 글(`_요소_갈래` 열쇠) — 카드가 있으면 카드에서: 모두 완료면 완료, 아니면 보류(러너가 멈춘 것은 멈춤) > 진행 > 검토 > 대기 > 아이디어.
+    카드가 없으면 종류에서: 카드 → 카드 없음, 사람 → 사람이 할 일 남음, 외부 대기 → 외부 답 기다림, 그 밖 → 남음. 종류 칸 끝에 「끝 날짜」가 있으면 끝."""
+    if e.get("없어짐"):
+        return "없어짐"
+    if 카드들:
+        if all(c["상태"] == "완료" for c in 카드들):
+            return "완료"
+        for 상태 in ("보류", "진행", "검토", "대기", "아이디어"):
+            걸린 = [c for c in 카드들 if c["상태"] == 상태]
+            if 걸린:
+                return "멈춤" if 상태 == "보류" and any(러너가_멈춤(c) for c in 걸린) else 상태
+        return "남음"
+    if e.get("끝"):
+        return "끝"
+    return {"카드": "카드 없음", "사람": "사람이 할 일 남음", "외부 대기": "외부 답 기다림"}.get(e.get("종류"), "카드 없는 일 남음")
+
+
+def 지도_모양(자료, cards):
+    """지도 자료와 합친 카드 목록 → 시나리오마다 요소 상태·판정·까닭·선, 시나리오 사이 선. 그리기와 상관없는 순수 계산이다.
+    시나리오 사이 선은 두 종류다 — ① 머리 표 「선행 시나리오」(먼저 끝나야 함, 열 순서는 이것으로만 정한다)
+    ② 요소 표의 다른 시나리오 선행(`SC-08/E-1`)을 시나리오 쌍마다 하나로 묶은 「요소가 기다림」(문서에 적힌 사실이고 순서를 정하지 않는다).
+    ①이 없거나 고리를 이루면 층은 None 이고 `순서 알림` 이 그 사정을 말한다.
+    요소 사이 선: 요소 표 「선행」이 문서에 적힌 선(`(겹침)` 표시면 겹침), 카드 머리말 `선행:` 에만 있는 것은 추정한 선."""
+    번호들 = [s["번호"] for s in 자료["시나리오"]]
+    by = {s["번호"]: s for s in 자료["시나리오"]}
+    out = []
+    for s in 자료["시나리오"]:
+        mine = [c for c in cards if c["시나리오"] == s["번호"]]
+        els, ids = [], [e["번호"] for e in s["요소"]]
+        for e in s["요소"]:
+            잡은 = [c for c in mine if e["번호"] in c["요소"]]
+            els.append(dict(e, 상태=_요소_상태(e, 잡은), 카드=[{"file": c["file"], "title": c["title"], "상태": c["상태"]} for c in 잡은]))
+        세는 = [e for e in els if not e["없어짐"]]
+        수 = {k: 0 for k, _ in _막대_차례}
+        for e in 세는:
+            수[_요소_갈래[e["상태"]]] += 1
+        def 번호들_(xs):
+            return "·".join(e["번호"] for e in xs[:3]) + (" 외 %d" % (len(xs) - 3) if len(xs) > 3 else "")
+        멈춤 = [e for e in 세는 if e["상태"] == "멈춤"]                  # 러너가 멈춘 것(`러너가_멈춤`) — 전체 현황의 「멈춤」과 같은 기준
+        미룸 = [e for e in 세는 if e["상태"] in ("보류", "외부 답 기다림")]  # 사람이 일부러 미룬 보류(전체 현황의 「미룸」)와 밖의 답을 기다리는 요소
+        도는 = [e for e in 세는 if _요소_갈래[e["상태"]] == "c-run"]
+        다음 = [e for e in 세는 if e["상태"] == "대기"]
+        없음 = [e for e in 세는 if e["상태"] in ("카드 없음", "아이디어")]
+        if s.get("오류"):
+            판정, 까닭 = "막힘", s["오류"]
+        elif s["상태"] == "완료":
+            판정, 까닭 = "완료", "문서 상태가 완료입니다"
+        elif 세는 and 수["c-done"] == len(세는):
+            판정, 까닭 = "완료 선언 대기", "요소 %d개가 모두 끝났습니다 — 완료 선언만 남았습니다" % len(세는)
+        elif 멈춤:
+            판정, 까닭 = "막힘", "%s 러너가 멈춤" % 번호들_(멈춤)
+        elif s["상태"] == "초안":
+            판정 = "초안 — 승인 전"                       # 승인 전이라도 요소 진행과 미룬·기다리는·도는 것을 가리지 않는다
+            까닭 = " · ".join(["초안 — 승인 전", "끝 %d/%d" % (수["c-done"], len(세는))] + ["%s %d" % (글, len(xs)) for 글, xs in (
+                ("미룸(보류)", [e for e in 미룸 if e["상태"] == "보류"]), ("밖의 답 기다림", [e for e in 미룸 if e["상태"] != "보류"]),
+                ("도는 것", 도는), ("대기", 다음), ("카드 없음", [e for e in 없음 if e["상태"] == "카드 없음"])) if xs])
+        elif 미룸:
+            판정 = "미룸·밖의 답 기다림"
+            보류 = [e for e in 미룸 if e["상태"] == "보류"]
+            밖 = [e for e in 미룸 if e["상태"] != "보류"]
+            까닭 = " · ".join(x for x in ("%s 미룸(보류)" % 번호들_(보류) if 보류 else "", "%s 밖의 답 기다림" % 번호들_(밖) if 밖 else "") if x)
+        elif 도는 or 다음:
+            판정 = "진행"
+            까닭 = " · ".join("%s: %s" % (글, 번호들_(xs)) for 글, xs in (("도는 것", 도는), ("다음", 다음)) if xs)
+        elif 없음:
+            판정 = "카드가 아직 없음"
+            n없음 = sum(1 for e in 없음 if e["상태"] == "카드 없음")
+            까닭 = " · ".join(x for x in ("카드 없는 요소 %d" % n없음 if n없음 else "", "아이디어 카드 %d" % (len(없음) - n없음) if len(없음) > n없음 else "",
+                                         "끝 %d/%d" % (수["c-done"], len(세는))) if x)
+        elif 수["c-done"]:                               # 끝난 것이 있고 남은 것은 카드로 하지 않는 일(사람·종류 없는 「(카드 아님)」)뿐
+            남 = {}
+            for e in 세는:
+                if _요소_갈래[e["상태"]] == "c-left":
+                    남[e["상태"]] = 남.get(e["상태"], 0) + 1
+            판정, 까닭 = "카드 밖 일 남음", "끝 %d/%d — 남은 것: %s" % (수["c-done"], len(세는), " · ".join("%s %d" % kv for kv in 남.items()))
+        else:
+            판정 = "시작 전"
+            까닭 = "요소 표가 비었습니다" if not 세는 else "남은 요소 %d개 — 카드가 아직 돌지 않았습니다" % (len(세는) - 수["c-done"])
+        선 = {}
+        for e in s["요소"]:
+            for p in e["선행"]:
+                if p in ids:
+                    선[(p, e["번호"])] = (p in e.get("겹침", []), False)
+        for c in mine:
+            for tok in c["선행"]:
+                if tok in ids:
+                    for e in c["요소"]:
+                        if e in ids and (tok, e) not in 선 and tok != e:
+                            선[(tok, e)] = (False, True)
+        out.append({"번호": s["번호"], "이름": s["이름"], "상태": s["상태"], "file": s["file"], "오류": s.get("오류", ""),
+                    "행위자": s["행위자"], "외부": s["외부"], "선행 시나리오": s["선행 시나리오"], "요소": els, "수": 수, "분모": len(세는),
+                    "판정": 판정, "까닭": 까닭, "카드 수": len(mine), "요소 선": [(a, z, 겹, 추정) for (a, z), (겹, 추정) in 선.items()]})
+    선행 = [(p, s["번호"]) for s in 자료["시나리오"] for p in dict.fromkeys(s["선행 시나리오"]) if p in by and p != s["번호"]]
+    기다림 = {}                                         # {(뒤 시나리오, 앞 시나리오): 요소 관계 수} — 뒤의 요소가 앞의 요소를 기다린다
+    for s in 자료["시나리오"]:
+        for e in s["요소"]:
+            if e["없어짐"]:
+                continue
+            for ref in dict.fromkeys(e["다른 시나리오 선행"]):
+                p = ref.partition("/")[0]
+                if p in by and p != s["번호"]:
+                    기다림[(s["번호"], p)] = 기다림.get((s["번호"], p), 0) + 1
+    선, 본 = [], set()
+    for a, z in 선행:                                   # ① 머리 표 「선행 시나리오」 — a 가 먼저 끝나야 z. 같은 쌍의 요소 관계 수를 함께 적는다
+        if frozenset((a, z)) in 본:
+            continue
+        본.add(frozenset((a, z)))
+        선.append({"종류": "선행", "앞": a, "뒤": z, "요소": 기다림.get((z, a), 0) + 기다림.get((a, z), 0)})
+    for (z, a), n in sorted(기다림.items()):            # ② 요소 표의 다른 시나리오 선행 — 두 상자 사이는 선 하나, 서로 기다리면 「서로」
+        if frozenset((a, z)) in 본:
+            continue
+        본.add(frozenset((a, z)))
+        반대 = 기다림.get((a, z), 0)
+        선.append({"종류": "기다림", "앞": a, "뒤": z, "요소": n + 반대, "서로": bool(반대), "수": (n, 반대)})
+    층, 알림 = None, ""
+    if not 선행:
+        알림 = "선행 시나리오가 문서에 적히지 않아 순서를 매기지 않았습니다 — 문서 번호 순으로 놓았습니다"
+    else:
+        고리 = _고리(번호들, 선행)
+        if 고리:
+            알림 = "선행 시나리오가 고리를 이룹니다(%s) — 순서를 매기지 않고 문서 번호 순으로 놓았습니다" % " → ".join(고리 + 고리[:1])
+        else:
+            층 = _층(번호들, 선행)
+    return {"시나리오": out, "선": 선, "번호들": 번호들, "층": 층, "순서 알림": 알림}
+
+
+def _고리(노드들, 선들):
+    """`(앞, 뒤)` 선이 고리를 이루면 그 고리의 노드 차례(처음 찾은 하나), 아니면 빈 목록."""
+    다음 = {n: [] for n in 노드들}
+    for a, z in 선들:
+        if a in 다음 and z in 다음:
+            다음[a].append(z)
+    색, 길 = {}, []
+
+    def 찾기(n):
+        색[n] = 1
+        길.append(n)
+        for z in 다음[n]:
+            if 색.get(z) == 1:
+                return 길[길.index(z):]
+            if not 색.get(z):
+                got = 찾기(z)
+                if got:
+                    return got
+        색[n] = 2
+        길.pop()
+        return []
+    for n in 노드들:
+        if not 색.get(n):
+            got = 찾기(n)
+            if got:
+                return list(got)
+    return []
+
+
+def 지도_한문장(모양, 카드수=0):
+    """프로젝트 지도 맨 위 답 한 문장 — 판정마다 센 수, 막힌 곳(없으면 완료 선언을 기다리는 곳)."""
+    scs = 모양["시나리오"]
+    if not scs:
+        return "이 프로젝트에는 시나리오 문서가 없습니다" + (" — 카드 %d장은 모두 시나리오 밖입니다" % 카드수 if 카드수 else "")
+    수 = {k: [s for s in scs if s["판정"] == k] for k in _지도_판정_클래스}
+    조각 = []
+    끝 = len(수["완료"]) + len(수["완료 선언 대기"])
+    if 끝:
+        조각.append("%d개 완료" % 끝 + (" (선언 대기 %d 포함)" % len(수["완료 선언 대기"]) if 수["완료 선언 대기"] else ""))
+    for k, 글 in _지도_판정_글:
+        if 수[k]:
+            조각.append(글 % len(수[k]))
+    말 = "시나리오 %d개 가운데 %s" % (len(scs), ", ".join(조각))
+    if 수["막힘"]:
+        첫 = 수["막힘"][0]
+        말 += " — 지금 막힌 곳은 %s(%s)" % (첫["번호"], 첫["까닭"]) + (" 외 %d곳" % (len(수["막힘"]) - 1) if len(수["막힘"]) > 1 else "")
+    elif 수["완료 선언 대기"]:
+        말 += " — 완료 선언을 기다리는 곳은 %s" % ", ".join(s["번호"] for s in 수["완료 선언 대기"][:3])
+    return 말
+
+
+def _지도_주소_(name, sc=""):
+    return "/map?p=%s" % urllib.parse.quote(name, safe="") + ("&sc=%s#drill" % urllib.parse.quote(sc, safe="") if sc else "")
+
+
+def _시나리오_그림(name, 모양, 고른):
+    """시나리오 지도 SVG — 상자마다 번호·판정·이름·요소 진행 막대·행위자·외부. 상자를 누르면 그 자리에서 요소로 펼친다(`sc=`)."""
+    esc = html.escape
+    scs = 모양["시나리오"]
+    by = {s["번호"]: s for s in scs}
+    접기 = len(scs) > 10                                  # 많으면 끝난 시나리오를 낮은 상자로 접는다
+    층 = 모양["층"] or {n: 0 for n in 모양["번호들"]}
+    기다림 = [x for x in 모양["선"] if x["종류"] == "기다림"]
+    선들 = [(x["앞"], x["뒤"], x) for x in 모양["선"]]
+    # 번호 순 배치(층 없음)에서는 「요소가 기다림」 선을 그리지 않는다 — 중간 상자 뒤로 지나가 틈의 조각이 없는 관계처럼 읽힌다.
+    # 층이 있어도 다른 상자를 가로지르는 선(선행 실선 포함)은 그리지 않고 두 상자에 꼬리표로 단다. 꼬리표 줄이 생기면 상자를 키워 다시 놓는다.
+    그려도 = lambda t: t[2]["종류"] == "선행" or (모양["층"] is not None and len(기다림) <= 기다림_그림_상한)  # noqa: E731
+    덧 = 0
+    for _ in range(2):
+        W, H, h작 = 244, 132 + 덧, 46 + 덧
+        높이 = lambda n, H=H, h작=h작: h작 if 접기 and by[n]["판정"] in ("완료", "완료 선언 대기") and n != 고른 else H  # noqa: E731
+        자리, (폭, 키), 머리들 = _배치(모양["번호들"], 층, 높이, W)
+        그릴, 못 = _선_가르기(선들, 자리, 높이, W, 그려도)
+        if not 못 or 덧:
+            break
+        덧 = 16
+    꼬리표 = {}
+    for a, z, x in 못:
+        if x["종류"] == "선행":
+            꼬리표.setdefault(z, []).append(("← " + a, a, "%s 이 먼저 끝나야 %s (선행 시나리오)" % (a, z)))
+            꼬리표.setdefault(a, []).append(("→ " + z, z, "%s 이 먼저 끝나야 %s (선행 시나리오)" % (a, z)))
+        else:
+            for n, m in ((a, z), (z, a)):
+                꼬리표.setdefault(n, []).append(("↔ " + m, m, 기다림_글(x)))
+    몸 = (['<text class="lane" x="%d" y="%d">%s</text>' % (14 + i * (W + 56), 16, 글) for i, 글 in enumerate(머리들) if 글]
+         if 모양["층"] and len(set(머리들) - {""}) > 1 else [])        # 순서를 매기지 않았으면 「먼저·n번째」를 달지 않는다
+    몸.append(_시나리오_선_그림(자리, 높이, W, [x for _, _, x in 그릴]))
+    for n in 모양["번호들"]:
+        s, (x, y), h = by[n], 자리[n], 높이(n)
+        전 = "%s %s — %s · %s" % (n, s["이름"], s["판정"], s["까닭"])
+        g = ['<title>%s</title>' % esc(전)]
+        g.append('<rect class="bx%s" x="%d" y="%d" width="%d" height="%d" rx="6"/>' % (" on" if n == 고른 else " sm" if h == h작 else "", x, y, W, h))
+        g.append('<rect class="%s" x="%d" y="%d" width="5" height="%d"/>' % (_지도_판정_색[s["판정"]], x, y, h))
+        g.append('<text class="t1" x="%d" y="%d">%s</text>' % (x + 12, y + 17, esc(_자름("%s · %s" % (n, s["판정"]), W - 20, 12))))
+        g.append('<text class="t2" x="%d" y="%d">%s</text>' % (x + 12, y + 35, esc(_자름(s["이름"] or "이름 없음", W - 20, 13))))
+        if h != h작:
+            분모 = s["분모"] or 1
+            bx = x + 12
+            g.append('<rect class="trk" x="%d" y="%d" width="%d" height="7"/>' % (bx, y + 45, W - 24))
+            for cls, _ in _막대_차례:
+                w = (W - 24) * s["수"][cls] / 분모 if s["분모"] else 0
+                if w:
+                    g.append('<rect class="%s" x="%.1f" y="%d" width="%.1f" height="7"/>' % (cls, bx, y + 45, w))
+                    bx += w
+            진행 = "완료 %d/%d" % (s["수"]["c-done"], s["분모"]) + "".join(" · %s %d" % (글, s["수"][cls]) for cls, 글 in _막대_차례[1:] if s["수"][cls])
+            g.append('<text class="t3" x="%d" y="%d">%s</text>' % (x + 12, y + 67, esc(_자름(진행 if s["분모"] else "요소 표 없음", W - 20, 11.5))))
+            g.append('<text class="t3" x="%d" y="%d">%s</text>' % (x + 12, y + 84, esc(_자름(s["까닭"], W - 20, 11.5))))
+            for i, (k, 값) in enumerate((("행위자", s["행위자"]), ("외부", s["외부"]))):
+                g.append('<text class="t4" x="%d" y="%d">%s</text>' % (x + 12, y + 102 + i * 16, esc(_자름("%s: %s" % (k, ", ".join(값) if 값 else "문서에 아직 적히지 않음"), W - 20, 11))))
+        몸.append('<a href="%s" aria-label="%s">%s</a>' % (esc(_지도_주소_(name, n), quote=True), esc(전, quote=True), "".join(g)))
+        if 꼬리표.get(n):
+            몸.append(_꼬리표_그림(x + 12, y + h - 7, W - 20, [(글, _지도_주소_(name, m), 설명) for 글, m, 설명 in 꼬리표[n]]))
+    return ('<div class="mapwrap"><svg role="group" aria-label="%s" width="%d" height="%d" viewBox="0 0 %d %d">%s</svg></div>'
+            % ("시나리오 지도 — 왼쪽일수록 먼저" if 모양["층"] else "시나리오 지도 — 문서 번호 순", 폭, 키, 폭, 키, "".join(몸)))
+
+
+def _잇는_길(자리, 높이, 폭, a, z):
+    """두 상자를 잇는 곡선 `(d, 시작 x, 시작 y, 끝 x, 끝 y, 끝 방향)` — 앞이 왼쪽이면 오른쪽 가운데→왼쪽 가운데, 오른쪽이면 그 거꾸로,
+    같은 열이면 오른쪽으로 둥글게 나갔다 들어온다. 방향은 끝 화살촉이 향하는 쪽(1 오른쪽, -1 왼쪽)."""
+    (ax, ay), (zx, zy) = 자리[a], 자리[z]
+    y1, y2 = ay + min(높이(a) / 2, 40), zy + min(높이(z) / 2, 40)
+    if ax + 폭 <= zx:
+        x1, x2, d = ax + 폭, zx - 1, 1
+    elif zx + 폭 <= ax:
+        x1, x2, d = ax, zx + 폭 + 1, -1
+    else:
+        x1, x2 = ax + 폭, zx + 폭 + 1
+        return ("M%.1f %.1f C%.1f %.1f %.1f %.1f %.1f %.1f" % (x1, y1, x1 + 40, y1, x2 + 40, y2, x2 + 7, y2)), x1, y1, x2, y2, -1
+    dx = max(18.0, abs(x2 - x1) / 2) * d
+    return ("M%.1f %.1f C%.1f %.1f %.1f %.1f %.1f %.1f" % (x1, y1, x1 + dx, y1, x2 - dx, y2, x2 - 7 * d, y2)), x1, y1, x2, y2, d
+
+
+기다림_그림_상한 = 8          # 요소가 기다리는 시나리오 쌍이 이보다 많으면 그림에서 빼고 글 목록으로만 — 선이 엉켜 진해지면 다른 뜻으로 읽힌다
+
+
+def 기다림_글(x):
+    """「요소가 기다림」 선 하나의 글 — 서로 기다리면 두 방향의 수."""
+    if x["서로"]:
+        return "%s·%s 서로 기다림 %d·%d" % (x["뒤"], x["앞"], x["수"][0], x["수"][1])
+    return "%s 의 요소 %d개가 %s 의 요소를 기다림" % (x["뒤"], x["요소"], x["앞"])
+
+
+def _시나리오_선_그림(자리, 높이, 폭, 선들):
+    """시나리오 사이 선 — 뜻 하나에 모양 하나. ① 선행 시나리오: 실선과 화살촉. ② 요소가 기다림: 가는 선과 양 끝 점, 화살촉 없음.
+    같은 두 상자 사이는 선 하나이고, 수는 선에 걸린 설명(`<title>`)과 그림 아래 목록이 말한다."""
+    out = []
+    for x in 선들:
+        a, z = x["앞"], x["뒤"]
+        if a not in 자리 or z not in 자리:
+            continue
+        d, x1, y1, x2, y2, 쪽 = _잇는_길(자리, 높이, 폭, a, z)
+        if x["종류"] == "선행":
+            글 = "%s 이 먼저 끝나야 %s" % (a, z) + (" — 요소 %d개도 기다림" % x["요소"] if x["요소"] else "")
+            out.append('<g><title>%s</title><path class="e1" d="%s"/><polygon class="ah" points="%.1f,%.1f %.1f,%.1f %.1f,%.1f"/></g>'
+                       % (html.escape(글), d, x2, y2, x2 - 8 * 쪽, y2 - 4, x2 - 8 * 쪽, y2 + 4))
+        else:
+            out.append('<g><title>%s</title><path class="e2" d="%s"/><circle class="dot2" cx="%.1f" cy="%.1f" r="3"/><circle class="dot2" cx="%.1f" cy="%.1f" r="3"/></g>'
+                       % (html.escape(기다림_글(x)), d, x1, y1, x2, y2))
+    return "".join(out)
+
+
+def _기다림_목록(name, 모양):
+    """요소가 다른 시나리오 요소를 기다리는 쌍의 글 목록 — 많은 차례. 쌍이 `기다림_그림_상한` 보다 많아 그림에서 뺐으면 펼쳐 둔다."""
+    xs = sorted((x for x in 모양["선"] if x["종류"] == "기다림"), key=lambda x: (-x["요소"], x["뒤"], x["앞"]))
+    if not xs:
+        return ""
+    뺌 = len(xs) > 기다림_그림_상한
+    esc = html.escape
+    return ('<details class="stay fold"%s><summary>요소가 다른 시나리오 요소를 기다리는 쌍 %d개%s</summary><ul class="rows2">%s</ul></details>'
+            % (" open" if 뺌 else "", len(xs), " — 많아서 그림에서는 뺐습니다" if 뺌 else "",
+               "".join('<li class="r2"><div class="t">%s</div><div class="w"><a href="%s">%s</a> · <a href="%s">%s</a></div></li>'
+                       % (esc(기다림_글(x)), esc(_지도_주소_(name, x["뒤"]), quote=True), esc(x["뒤"]), esc(_지도_주소_(name, x["앞"]), quote=True), esc(x["앞"]))
+                       for x in xs)))
+
+
+def _시나리오_선_범례():
+    선 = lambda cls, 덧="": '<svg width="40" height="10" aria-hidden="true"><line x1="4" y1="5" x2="36" y2="5" class="%s"/>%s</svg>' % (cls, 덧)  # noqa: E731
+    return ('<span>%s 선행 시나리오(머리 표) — 앞이 먼저 끝나야 함</span><span>%s 요소가 다른 시나리오 요소를 기다림(요소 표) — 순서는 정하지 않음</span>'
+            % (선("e1", '<polygon class="ah" points="38,5 31,2 31,8"/>'), 선("e2", '<circle class="dot2" cx="4" cy="5" r="3"/><circle class="dot2" cx="36" cy="5" r="3"/>')))
+
+
+def _요소_모양(kind, x, y, w, h, 켬):
+    """요소 종류마다 다른 상자 모양 — 카드는 네모, 사람은 둥근 점선, 외부 대기는 모서리를 깎은 팔각, 다른 곳의 카드는 겹선, 종류 없음은 점 테두리."""
+    on = " on" if 켬 else ""
+    if kind == "사람":
+        return '<rect class="bx k-사람%s" x="%d" y="%d" width="%d" height="%d" rx="16"/>' % (on, x, y, w, h)
+    if kind == "외부 대기":
+        c = min(12, h // 3, w // 4)
+        return '<polygon class="bx%s" points="%d,%d %d,%d %d,%d %d,%d %d,%d %d,%d %d,%d %d,%d"/>' % (
+            on, x + c, y, x + w - c, y, x + w, y + c, x + w, y + h - c, x + w - c, y + h, x + c, y + h, x, y + h - c, x, y + c)
+    if kind == "다른 곳의 카드":
+        return ('<rect class="bx%s" x="%d" y="%d" width="%d" height="%d" rx="2"/><rect class="bx" x="%d" y="%d" width="%d" height="%d" rx="1" fill="none"/>'
+                % (on, x, y, w, h, x + 4, y + 4, w - 8, h - 8))
+    if kind == "카드 아님":
+        return '<rect class="bx k-없음%s" x="%d" y="%d" width="%d" height="%d" rx="2"/>' % (on, x, y, w, h)
+    return '<rect class="bx%s" x="%d" y="%d" width="%d" height="%d" rx="2"/>' % (on, x, y, w, h)
+
+
+def _종류_범례():
+    def 한(kind, 글):
+        return '<span><svg width="30" height="18" aria-hidden="true">%s</svg>%s</span>' % (_요소_모양(kind, 1, 1, 28, 16, False), 글)
+    return 한("카드", "카드") + 한("사람", "사람이 할 일") + 한("외부 대기", "외부 대기") + 한("다른 곳의 카드", "다른 곳의 카드") + 한("카드 아님", "종류가 적히지 않음")
+
+
+def _요소_그림(item, s, 전체):
+    """시나리오 하나의 요소 지도 SVG — 요소마다 상태·종류·무엇·카드 수, 다른 시나리오 요소에 기대면 그 시나리오로 가는 고리. 요소를 누르면 그 카드 화면."""
+    esc = html.escape
+    name = item["name"]
+    by = {x["번호"]: x for x in 전체["시나리오"]}
+    els = [e for e in s["요소"] if not e["없어짐"]]
+    접기 = len(els) > 24
+    요소 = {e["번호"]: e for e in els}
+    ids = list(요소)
+    선 = [x for x in s["요소 선"] if x[0] in 요소 and x[1] in 요소]
+    층 = _층(ids, [(a, z) for a, z, _, _ in 선])
+    덧 = 0
+    for _ in range(2):                                  # 다른 상자를 가로지르는 선은 꼬리표로 — 꼬리표 줄이 생기면 상자를 키워 다시 놓는다
+        W, H, h작 = 216, 96 + 덧, 40 + 덧
+        높이 = lambda n, H=H, h작=h작: h작 if 접기 and 요소[n]["상태"] in ("완료", "끝") else H  # noqa: E731
+        자리, (폭, 키), 머리들 = _배치(ids, 층, 높이, W, 사이x=48)
+        그릴, 못 = _선_가르기(선, 자리, 높이, W)
+        if not 못 or 덧:
+            break
+        덧 = 14
+    꼬리표 = {}
+    for a, z, 겹, 추정 in 못:
+        뜻 = "%s 이 먼저 끝나야 %s%s" % (a, z, " (겹침)" if 겹 else " (추정 — 카드 머리말에만 있음)" if 추정 else "")
+        꼬리표.setdefault(z, []).append(("← " + a, a, 뜻))
+        꼬리표.setdefault(a, []).append(("→ " + z, z, 뜻))
+    몸 = ['<text class="lane" x="%d" y="%d">%s</text>' % (14 + i * (W + 48), 16, 글) for i, 글 in enumerate(머리들) if 글] if len(set(머리들) - {""}) > 1 else []
+    몸.append(_선_그림(자리, 높이, W, 그릴))
+
+    def 요소_고리(n):
+        카드 = sorted(요소[n]["카드"], key=lambda c: c["상태"] == "완료")
+        return (_주소(name) + urllib.parse.quote(카드[0]["file"])) if 카드 else (_주소(name) + "plan/" + urllib.parse.quote(s["file"]))
+    for n in ids:
+        e, (x, y), h = 요소[n], 자리[n], 높이(n)
+        카드 = sorted(e["카드"], key=lambda c: c["상태"] == "완료")
+        고리 = (_주소(name) + urllib.parse.quote(카드[0]["file"])) if 카드 else (_주소(name) + "plan/" + urllib.parse.quote(s["file"]))
+        종류글 = e["종류"] + (" — " + e["종류 설명"] if e.get("종류 설명") else "")
+        전 = "%s %s — %s · %s · %s" % (n, e["무엇"], e["상태"], 종류글, "카드 %d장" % len(카드) if 카드 else "카드 없음")
+        g = ['<title>%s</title>' % esc(전), _요소_모양(e["종류"], x, y, W, h, False)]
+        g.append('<rect class="%s" x="%d" y="%d" width="5" height="%d"/>' % (_요소_갈래[e["상태"]], x + 1, y + 1, h - 2))
+        g.append('<text class="t1" x="%d" y="%d">%s</text>' % (x + 13, y + 17, esc(_자름("%s · %s" % (n, e["상태"]), W - 22, 12))))
+        if h == h작:
+            g.append('<text class="t3" x="%d" y="%d">%s</text>' % (x + 13, y + 33, esc(_자름(e["무엇"], W - 22, 11.5))))
+        else:
+            for i, 줄 in enumerate(_두줄(e["무엇"] or "설명 없음", W - 22, 12)):
+                g.append('<text class="t3" x="%d" y="%d">%s</text>' % (x + 13, y + 34 + i * 15, esc(줄)))
+            g.append('<text class="t4" x="%d" y="%d">%s</text>' % (x + 13, y + 68, esc(_자름("%s · %s" % (종류글, "카드 %d장" % len(카드) if 카드 else "카드 없음"), W - 22, 11))))
+        몸.append('<a href="%s" aria-label="%s">%s</a>' % (esc(고리, quote=True), esc(전, quote=True), "".join(g)))
+        if h != h작 and e["다른 시나리오 선행"]:
+            ref = e["다른 시나리오 선행"][0]
+            sc, _, en = ref.partition("/")
+            남 = next((x["상태"] for x in (by.get(sc) or {}).get("요소", []) if x["번호"] == en), "문서에 없음")
+            글 = "← %s %s" % (ref, 남) + (" 외 %d" % (len(e["다른 시나리오 선행"]) - 1) if len(e["다른 시나리오 선행"]) > 1 else "")
+            몸.append('<a href="%s"><title>%s</title><text class="t5" x="%d" y="%d">%s</text></a>'
+                     % (esc(_지도_주소_(name, sc) if sc in by else _지도_주소_(name), quote=True),
+                        esc("다른 시나리오에 기댐: " + ", ".join(e["다른 시나리오 선행"])), x + 13, y + 86, esc(_자름(글, W - 22, 11))))
+        if 꼬리표.get(n):
+            몸.append(_꼬리표_그림(x + 13, y + h - 6, W - 22, [(글, 요소_고리(m), 설명) for 글, m, 설명 in 꼬리표[n]]))
+    return ('<div class="mapwrap"><svg role="group" aria-label="%s 요소 지도 — 왼쪽일수록 먼저" width="%d" height="%d" viewBox="0 0 %d %d">%s</svg></div>'
+            % (esc(s["번호"], quote=True), 폭, 키, 폭, 키, "".join(몸)))
+
+
+def render_map(item, items, 모양, 자료, 고른, cards, 낡음글="", 오류=""):
+    """「프로젝트 지도」 — 질문은 「이 프로젝트는 무엇으로 이루어져 있고 어디까지 왔는가」. 맨 위 답 한 문장(`지도_한문장`),
+    프로젝트 고르개, 시나리오 지도(선행 순 왼쪽에서 오른쪽, 선 범례), 고른 시나리오의 요소 지도(드릴다운), 외부 서비스 대장, 문서에 아직 없는 칸, 시나리오 밖 카드 순.
+    `모양` 이 None 이면 문서를 아직 못 읽은 것(처음 계산 중·실패) — `오류` 를 보인다."""
+    esc = html.escape
+    name = item["name"] if item else ""
+    고르개 = '<div class="chips2" role="group" aria-label="프로젝트 고르기"><span class="lb">프로젝트</span>%s</div>' % "".join(
+        '<a class="chip2" href="%s"%s>%s</a>' % (esc(_지도_주소_(i["name"]), quote=True), ' aria-current="page"' if i["name"] == name else "", esc(i["name"]))
+        for i in items)
+    질문 = "이 화면의 질문 — 이 프로젝트는 무엇으로 이루어져 있고 어디까지 왔는가"
+    if item is None:
+        return _셋_틀("map", 질문, "보는 프로젝트가 없습니다", "", '<p class="none">%s 의 "projects"·"보기" 에 올리면 보인다</p>' % esc(LIST_FILE))
+    밖 = [c for c in cards if c["시나리오"] not in {s["번호"] for s in (모양 or {}).get("시나리오", [])}]
+    if 모양 is None:
+        return _셋_틀("map", 질문, 오류 or 처음_계산중, "", 고르개, refresh=0)
+    답 = 지도_한문장(모양, len(cards))
+    sub = "문서 기준: %s" % esc(자료["출처"])                   # 맨 위 작은 줄(`<p>` 안)은 글만 — 고르개·계산 중 줄은 본문 머리에 둔다
+    scs = 모양["시나리오"]
+    by = {s["번호"]: s for s in scs}
+    body = 고르개 + ('<p class="sg-hint">%s</p>' % esc(낡음글) if 낡음글 else "")
+    if scs:
+        막대범례 = "".join('<span><i class="sw %s"></i>%s</span>' % (cls, 글) for cls, 글 in _막대_차례)
+        급한 = sorted((x for x in scs if x["판정"] not in ("완료", "완료 선언 대기")), key=lambda x: list(_지도_판정_클래스).index(x["판정"]))
+        바로 = ('<div class="legend2"><span>바로 가기</span>%s</div>' % "".join(        # 그림이 가로로 넘쳐도 남은 시나리오를 글로 고른다 — 막힌 것이 먼저
+            '<a class="chip2" href="%s">%s · %s</a>' % (esc(_지도_주소_(name, x["번호"]), quote=True), esc(x["번호"]), esc(x["판정"])) for x in 급한)) if 급한 else ""
+        안내 = ("왼쪽일수록 먼저 끝나야 하는 것(머리 표 「선행 시나리오」) · " if 모양["층"] else "") + "상자를 누르면 그 안의 요소가 아래에 펼쳐집니다"
+        body += ('<section class="panel" aria-labelledby="h-sc"><div class="ph"><h2 id="h-sc">시나리오 %d개</h2>'
+                 '<span class="hint">%s</span></div>%s%s%s'
+                 '<div class="legend2">%s%s</div>%s</section>' % (len(scs), esc(안내), '<p class="note2">%s</p>' % esc(모양["순서 알림"]) if 모양["순서 알림"] else "",
+                                                                 _시나리오_그림(name, 모양, 고른), 바로, 막대범례, _시나리오_선_범례(), _기다림_목록(name, 모양)))
+        s = by.get(고른)
+        if 고른 and s is None:
+            body += '<p class="why">%s — 이 프로젝트에 그런 시나리오가 없습니다</p>' % esc(고른)
+        if s:
+            남은 = [e for e in s["요소"] if not e["없어짐"] and e["상태"] not in ("완료", "끝")]
+            기대 = sorted({r.partition("/")[0] for e in s["요소"] for r in e["다른 시나리오 선행"]})
+            남은글 = (" · ".join("%s %s(%s)" % (e["번호"], _자름(e["무엇"], 260, 13), e["상태"]) for e in 남은[:6])
+                    + (" 외 %d" % (len(남은) - 6) if len(남은) > 6 else "")) if 남은 else "없음 — 요소가 모두 끝났습니다"
+            줄 = ['<p class="note2%s"><b>남은 것</b> %s</p>' % (" warn" if s["판정"] == "막힘" else "", esc(남은글))]
+            if 기대:
+                줄.append('<p class="note2">기대는 다른 시나리오: %s</p>' % " · ".join(
+                    '<a href="%s">%s</a>' % (esc(_지도_주소_(name, x), quote=True), esc(x)) for x in 기대))
+            없어짐 = [e["번호"] for e in s["요소"] if e["없어짐"]]
+            if 없어짐:
+                줄.append('<p class="note2">없어진 요소 %d개(%s)는 그리지 않았습니다</p>' % (len(없어짐), esc(", ".join(없어짐))))
+            요소부분 = _요소_그림(item, s, 모양) if [e for e in s["요소"] if not e["없어짐"]] else '<p class="none">요소 표가 비었거나 읽지 못했습니다</p>'
+            body += ('<section class="panel" id="drill" aria-labelledby="h-drill"><div class="ph"><h2 id="h-drill"><a href="%s">%s</a> › %s %s</h2>'
+                     '<span class="hint">요소 %d개 · 끝 %d · 남은 것 %d · <a href="%s">문서 원문</a></span></div>%s%s'
+                     '<div class="legend2">%s</div><div class="legend2">%s</div></section>'
+                     % (esc(_지도_주소_(name), quote=True), esc(name), esc(s["번호"]), esc(s["이름"]), s["분모"], s["수"]["c-done"], len(남은),
+                        esc(_주소(name) + "plan/" + urllib.parse.quote(s["file"]), quote=True), "".join(줄), 요소부분, _종류_범례(), _선_범례()))
+        빈 = [(k, sum(1 for x in scs if not x[k])) for k in ("행위자", "외부", "선행 시나리오")]
+        if any(n for _, n in 빈):
+            body += ('<p class="meta">문서에 아직 적히지 않은 칸 — %s. 비어 있는 칸은 「문서에 아직 적히지 않음」으로 두고 지어내지 않습니다.</p>'
+                     % esc(" · ".join("%s 없는 시나리오 %d/%d" % (k, n, len(scs)) for k, n in 빈)))
+    else:
+        body += '<p class="none">docs/plan/ 에 SC-*.md 시나리오 문서가 없습니다.</p>'
+    대장 = 자료.get("대장")
+    if 대장:
+        body += ('<section class="panel" aria-labelledby="h-ext"><div class="ph"><h2 id="h-ext">외부 서비스 %d곳</h2><span class="hint">docs/plan/외부.md — 이름·방식·상태·기다리는 것만 보입니다</span></div>'
+                 '<ul class="rows2">%s</ul></section>' % (len(대장), "".join(
+                     '<li class="r2"><div class="t"><b>%s</b><small>%s</small></div><div class="w"><span class="st %s">%s</span>%s</div></li>'
+                     % (esc(x.get("이름", "")), esc(x.get("방식", "") or "방식 모름"),
+                        "st-stop" if "기다림" in x.get("상태", "") else "st-ok" if "구현됨" in x.get("상태", "") else "st-rest",
+                        esc(x.get("상태", "") or "상태 모름"),
+                        ("<br>기다리는 것: %s" % esc(x["기다리는 것"])) if x.get("기다리는 것") not in (None, "", "—", "-") else "") for x in 대장)))
+    else:
+        이름들 = sorted({n for x in scs for n in x["외부"]})
+        body += ('<section class="panel" aria-labelledby="h-ext"><div class="ph"><h2 id="h-ext">외부 서비스</h2></div><p class="none">%s</p></section>'
+                 % esc("외부 서비스 대장(docs/plan/외부.md)이 %s" % ("비었습니다" if 대장 == [] else "아직 없습니다")
+                       + (" — 시나리오에 적힌 이름: " + ", ".join(이름들) if 이름들 else "")))
+    if 밖:
+        열림 = [c for c in 밖 if c["상태"] != "완료"]
+        body += ('<p class="meta">시나리오 밖 카드 %d장(열린 것 %d장)은 지도에 없습니다 — <a href="%s">%s 칸반</a></p>'
+                 % (len(밖), len(열림), esc(_주소(name), quote=True), esc(name)))
+    return _셋_틀("map", 질문, 답, sub, body, 오류)
+
+
+# ── 작업 — 모든 프로젝트를 가로질러 지금 도는 것·기다리는 것·끝난 것 ──
+열세_단계 = ("01", "02", "03", "03a", "04", "05", "05u", "06", "07", "08", "09", "10", "11")   # 러너 한 바퀴의 단계 — 묶인 세션과 07a 는 가까운 자리로 본다
+_단계_자리 = {"01+03": "03", "02+06": "06", "07a": "07"}
+기다림_갈래 = ("앞 카드를 기다림", "겹쳐서 차례를 기다림", "앞 카드 없음 — 지금 배차는 집지 않습니다", "시나리오가 구현 중이 되기를 기다림", "배차가 집기를 기다림")
+
+
+_기다림_말 = {"앞 카드를 기다림": "앞 카드를 기다립니다", "겹쳐서 차례를 기다림": "겹쳐서 차례를 기다립니다",
+           "앞 카드 없음 — 지금 배차는 집지 않습니다": "선행이 가리키는 카드가 없어 지금 배차가 집지 않습니다",
+           "시나리오가 구현 중이 되기를 기다림": "초안 시나리오의 승인을 기다립니다"}
+
+
+def 단계_자리(단계):
+    """`단계:` 줄 → `(열세 단계 가운데 몇째(1부터) 또는 None, 이름)`."""
+    head = 단계.split()[0] if 단계.strip() else ""
+    head = _단계_자리.get(head, head)
+    if head not in 열세_단계:
+        return None, 단계.strip() or "단계 기록 없음"
+    return 열세_단계.index(head) + 1, STAGE_NAME.get(head, head)
+
+
+def _선행_카드(tok, c, cards):
+    """카드 머리말 `선행:` 한 항목이 가리키는 카드 — 배차(`bin/dispatch.py` `_prereq_cards`)와 같은 읽기: 시나리오에 묶인 카드는 `카드:이름`·`SC-04/E-5`·`E-3`, 밖의 카드는 카드 이름.
+    「이어지는 이슈」 표 거르기는 하지 않는다(화면 설명용)."""
+    if c["시나리오"] in ("", "—", "-"):
+        return [x for x in cards if x["file"][:-3] == tok], None, tok
+    if tok.startswith("카드:"):
+        n = tok[3:].strip()
+        return [x for x in cards if n and x["file"][:-3] == n], None, tok
+    sc, _, el = tok.partition("/")
+    if not (sc and el and "/" not in el):
+        sc, el = c["시나리오"], tok
+    return [x for x in cards if x["시나리오"] == sc and el in x["요소"]], sc, el
+
+
+def 선행_판정(c, cards):
+    """카드 머리말 `선행:` 을 배차(`bin/dispatch.py` 의 `_ready`·`missing_prereqs`, 「이어지는 이슈」 표 거르기 없이)와 같이 판정한다 —
+    `(없음, 안끝)`. 없음 = 가리키는 카드가 하나도 없는 항목(원문), 안끝 = `[(항목, 완료 아닌 카드들)]`. 둘 다 비면 배차가 선행으로는 막지 않는다.
+    배차의 판정이 바뀌면(예: 카드 없는 요소의 「끝」 표시를 읽게 되면) 이 함수 하나를 고친다 — 대조 시험(`test_board_screens3` W04)이 둘을 견준다."""
+    없음, 안끝 = [], []
+    for tok in c["선행"]:
+        걸린 = _선행_카드(tok, c, cards)[0]
+        if not 걸린:
+            없음.append(tok)
+        elif any(x["상태"] != "완료" for x in 걸린):
+            안끝.append((tok, [x for x in 걸린 if x["상태"] != "완료"]))
+    return 없음, 안끝
+
+
+DISPATCH_MIRROR_DIR = os.path.expanduser("~/.stop-loop/dispatch-mirror")   # 배차 `runner.MIRROR_DIR` 와 같은 자리 — 보드는 읽기만 한다
+
+
+def 배차_승인_기억(project):
+    """이 기기 배차가 원격의 「확정」 시나리오를 승인 처리했다는 기억(`dispatch.approved` 와 같은 파일 `<거울 해시>/승인.json`)의 시나리오 번호 집합.
+    없거나 못 읽으면 빈 집합."""
+    p = os.path.abspath(project)
+    try:
+        with open(os.path.join(DISPATCH_MIRROR_DIR, hashlib.sha1(p.encode("utf-8")).hexdigest()[:8], "승인.json"), encoding="utf-8") as f:
+            got = json.load(f)
+    except (OSError, ValueError):
+        return set()
+    return {k for k, v in got.items() if isinstance(v, dict)} if isinstance(got, dict) else set()
+
+
+def 기다림_까닭(c, cards, 지도들, 승인, 승인확인=frozenset()):
+    """대기 카드 하나가 왜 기다리는지 — `(갈래, 한 줄)`. 갈래는 `기다림_갈래` 가운데 하나다. 선행은 `선행_판정`(배차와 같은 판정)으로 가른다.
+    `지도들` = {시나리오 번호: planmap 시나리오(요소 종류·끝·겹침을 안다)} — 없으면 종류를 모르는 채로 읽는다.
+    `승인` = {시나리오 번호: 원격 문서 상태}. 「초안」이면 승인 전이라 배차가 집지 않는다. 「확정」은 배차가 승인을 처리했는지를 배차 기기가 안다 —
+    이 기기의 승인 기억이나 작업 사본의 「구현 중」(`승인확인`)이 없으면 그렇다고 한 줄 붙인다."""
+    없음, 안끝 = 선행_판정(c, cards)
+    if 없음:
+        조각 = []
+        for tok in 없음:
+            sc, _, el = tok.partition("/") if "/" in tok else (c["시나리오"], "", tok)
+            e = next((x for x in (지도들.get(sc) or {}).get("요소", []) if x["번호"] == el), None)
+            덧 = (" — %s%s" % (e["종류"], ", 문서에 「끝」 표시 있음(배차는 아직 이 표시를 읽지 않습니다)" if e.get("끝") else "")) if e and e["종류"] != "카드" else ""
+            조각.append(tok + 덧)
+        return "앞 카드 없음 — 지금 배차는 집지 않습니다", "선행이 가리키는 카드가 없음: " + ", ".join(조각)
+    if 안끝:
+        요소 = next((e for e in (지도들.get(c["시나리오"]) or {}).get("요소", []) if e["번호"] in c["요소"]), None)
+        겹침만 = bool(요소) and all(tok in 요소.get("겹침", []) for tok, _ in 안끝)
+        앞 = [x for _, xs in 안끝 for x in xs]
+        글 = ", ".join("%s(%s)" % (_자름(x["title"], 260, 12), x["상태"]) for x in 앞[:2]) + (" 외 %d" % (len(앞) - 2) if len(앞) > 2 else "")
+        return ("겹쳐서 차례를 기다림", "같은 파일을 고치는 앞 카드: " + 글) if 겹침만 else ("앞 카드를 기다림", "앞: " + 글)
+    st = 승인.get(c["시나리오"])
+    if st == "초안":
+        return "시나리오가 구현 중이 되기를 기다림", "%s 의 문서 상태가 「초안」 — 승인 전입니다" % c["시나리오"]
+    if st == "확정" and c["시나리오"] not in 승인확인:
+        return "배차가 집기를 기다림", "%s 는 확정 — 승인 처리 여부는 배차 기기가 압니다" % c["시나리오"]
+    return "배차가 집기를 기다림", ""
+
+
+def 작업_자료(items, rows, now=None, 지도들=None):
+    """작업 화면 자료 — 프로젝트마다 `project_row` 의 합친 카드에서. 요청마다 새로 계산한다(git 없음).
+    `{"도는": [...], "기다림": {갈래: [...]}, "끝": [...], "멈춤": n, "기기들": [...]}`.
+    `지도들` = {프로젝트 이름: {시나리오 번호: planmap 시나리오}} — 뒤 계산에 있는 것만(없으면 비어 있다)."""
+    now = now or dt.datetime.now()
+    지도들 = 지도들 or {}
+    월 = (now.date() - dt.timedelta(days=now.date().weekday())).isoformat()
+    out = {"도는": [], "기다림": {k: [] for k in 기다림_갈래}, "끝": [], "멈춤": 0, "기기들": set()}
+    for item, r in zip(items, rows):
+        cards = r.get("카드") or []
+        승인 = {s["번호"]: s["상태"] for s in r.get("시나리오들") or []}
+        승인확인 = 배차_승인_기억(item["path"]) | {s["번호"] for s in read_scenarios(os.path.join(item["path"], "docs", "plan")) if s["상태"] == "구현 중"}
+        for c in cards:
+            기기 = _기기_이름(c.get("도는 기계")) or "기기 모름"
+            if c["상태"] == "진행":
+                out["기기들"].add(기기)
+                e = size_estimate(cards, c)
+                out["도는"].append({"프로젝트": item["name"], "카드": c, "기기": 기기, "자리": 단계_자리(c["단계"]),
+                                   "실제": actual_minutes(c, now), "예상": e["분"], "예상까닭": e["까닭"], "표본": e["표본"]})
+            elif c["상태"] == "대기":
+                갈래, 글 = 기다림_까닭(c, cards, 지도들.get(item["name"]) or {}, 승인, 승인확인)
+                out["기다림"][갈래].append({"프로젝트": item["name"], "카드": c, "글": 글, "기기": _기기_이름(c.get("기기")) or _기기_이름(item.get("기기"))})
+            elif c["상태"] == "완료" and (c.get("갱신") or "") >= 월:
+                e = size_estimate(cards, c)
+                out["끝"].append({"프로젝트": item["name"], "카드": c, "실제": _숫자(c["누적"]), "예상": e["분"], "기기": 기기})
+        out["멈춤"] += sum(1 for _, _, 갈래 in _칸_고름([r])["멈춤"] if 갈래 != "예상 넘김")      # 러너가 멈춘 것과 경보 — 예상만 넘긴 도는 카드는 위 「지금 도는 것」이 말한다
+    out["도는"].sort(key=lambda x: (-(x["실제"] - x["예상"]) if x["예상"] else 0, x["프로젝트"], x["카드"]["file"]))
+    out["끝"].sort(key=lambda x: (x["카드"].get("갱신") or "", x["카드"]["file"]), reverse=True)
+    out["기기들"] = sorted(out["기기들"])
+    return out
+
+
+def 작업_한문장(자료):
+    """작업 화면 맨 위 답 한 문장 — 도는 수, 대기 수와 그 가운데 가장 큰 까닭(배차가 집기를 기다리는 것 말고)."""
+    n = len(자료["도는"])
+    대기 = sum(len(v) for v in 자료["기다림"].values())
+    앞 = "지금 %d장이 돌고 있고" % n if n else "지금 도는 카드는 없고"
+    if not 대기:
+        말 = 앞 + ", 대기 카드는 없습니다"
+    else:
+        큰 = max((k for k in 기다림_갈래[:-1] if 자료["기다림"][k]), key=lambda k: len(자료["기다림"][k]), default=None)
+        if 큰 is None:
+            말 = 앞 + ", 대기 %d장은 모두 배차가 집기를 기다립니다" % 대기
+        else:
+            말 = 앞 + ", 대기 %d장 가운데 %d장은 %s" % (대기, len(자료["기다림"][큰]), _기다림_말[큰])
+    if 자료["멈춤"]:
+        말 += " — 멈춘 카드 %d장은 %s에 있습니다" % (자료["멈춤"], 화면이름["todo"])
+    return 말
+
+
+def _작업_주소(p="", m=""):
+    q = [("p", p)] if p else []
+    q += [("m", m)] if m else []
+    return "/work" + ("?" + urllib.parse.urlencode(q) if q else "")
+
+
+def render_work(items, 자료, p="", m="", now=None, 낡음글=""):
+    """「작업」 — 질문은 「지금 무엇이 돌고 있고, 무엇이 끝났고, 무엇이 기다리는가」. 맨 위 답 한 문장(`작업_한문장`, 거른 뒤의 수),
+    프로젝트·기기 거르개, 지금 도는 것(단계 진행 막대·걸린 시간과 예상 대비), 기다리는 것(까닭별로 묶음), 이번 주 끝난 것, 멈춘 것은 수와 고리만, 프로젝트별 칸반 고리."""
+    esc = html.escape
+    now = now or dt.datetime.now()
+    거름 = lambda xs: [x for x in xs if (not p or x["프로젝트"] == p) and (not m or x.get("기기") == m)]  # noqa: E731
+    본 = {"도는": 거름(자료["도는"]), "기다림": {k: 거름(v) for k, v in 자료["기다림"].items()}, "끝": 거름(자료["끝"]),
+         "멈춤": 자료["멈춤"] if not p and not m else 0}
+    칩 = lambda 글, 주소, 켬: '<a class="chip2" href="%s"%s>%s</a>' % (esc(주소, quote=True), ' aria-current="page"' if 켬 else "", esc(글))  # noqa: E731
+    거르개 = ('<div class="chips2" role="group" aria-label="프로젝트로 거르기"><span class="lb">프로젝트</span>%s%s</div>'
+           % (칩("모두", _작업_주소("", m), not p), "".join(칩(i["name"], _작업_주소(i["name"], m), p == i["name"]) for i in items)))
+    기기들 = sorted(set(자료["기기들"]) | {x["기기"] for v in 자료["기다림"].values() for x in v if x["기기"]})
+    if 기기들:
+        거르개 += ('<div class="chips2" role="group" aria-label="기기로 거르기"><span class="lb">기기</span>%s%s</div>'
+                % (칩("모두", _작업_주소(p, ""), not m), "".join(칩(_기기_글(x), _작업_주소(p, x), m == x) for x in 기기들)))
+    sub = "모든 프로젝트를 가로질러 — 프로젝트·기기로 거르기"
+    머리 = 거르개 + ('<p class="sg-hint">%s</p>' % esc(낡음글) if 낡음글 else "")
+
+    def 도는(x):
+        c, (자리, 이름) = x["카드"], x["자리"]
+        칸 = "".join('<i class="%s"></i>' % ("d" if 자리 and i < 자리 else "now" if 자리 == i else "") for i in range(1, 14))
+        if x["예상"]:
+            비 = x["실제"] / x["예상"]
+            넘 = 비 >= 1
+            시간 = ('<div class="tbar2" role="img" aria-label="예상 대비 %d%%"><i class="%s" style="width:%d%%"></i><u style="left:%d%%"></u></div>'
+                  % (비 * 100, "over" if 넘 else "", min(100, 비 * 100), min(99, 100 / max(비, 1))))
+            판단 = ("예상 %s을 %s 넘김 — 지켜볼 만함" % (_분글(x["예상"]), _분글(x["실제"] - x["예상"])) if 넘
+                  else "예상 %s의 %d%% — 예상 안" % (_분글(x["예상"]), 비 * 100))
+            판단 += " (같은 크기 완료 %d장의 중앙값)" % x["표본"]
+        else:
+            넘, 시간, 판단 = False, "", "예상 없음 — %s" % x["예상까닭"]
+        return ('<div class="run2%s"><div><span class="pj2">%s</span><a class="t" href="%s">%s</a></div>'
+                '<div class="meta2"><span>기기 <b>%s</b></span><span>단계 <b>%s</b></span><span>걸린 시간 <b>%s</b></span></div>'
+                '<div class="steps2" role="img" aria-label="열세 단계 가운데 %s">%s</div>%s<span class="why2%s">%s</span></div>'
+                % (" over" if 넘 else "", esc(x["프로젝트"]), esc(_주소(x["프로젝트"]) + urllib.parse.quote(c["file"]), quote=True), esc(c["title"]),
+                   esc(_기기_글(x["기기"])), esc("%d/13 %s" % (자리, 이름) if 자리 else 이름), esc(_분글(x["실제"])),
+                   "%d째" % 자리 if 자리 else "어디인지 모름", 칸, 시간, " over" if 넘 else "", esc(판단)))
+    도는칸 = ('<section class="panel" aria-labelledby="h-run"><div class="ph"><h2 id="h-run">지금 도는 것 %d장</h2>'
+            '<span class="hint">예상보다 오래 걸린 것이 위 · 막대 칸 하나가 단계 하나</span></div>%s</section>'
+            % (len(본["도는"]), '<div class="runs2">%s</div>' % "".join(도는(x) for x in 본["도는"]) if 본["도는"] else '<p class="none">지금 도는 카드가 없습니다</p>'))
+
+    def 줄(x, 덧=""):
+        c = x["카드"]
+        return ('<li class="r2"><div class="t"><span class="pj2">%s</span><a href="%s">%s</a>%s</div><div class="w">%s</div></li>'
+                % (esc(x["프로젝트"]), esc(_주소(x["프로젝트"]) + urllib.parse.quote(c["file"]), quote=True), esc(c["title"]),
+                   '<small>%s</small>' % esc(x["글"]) if x.get("글") else "", 덧))
+    대기수 = sum(len(v) for v in 본["기다림"].values())
+    묶음들 = []
+    for k in 기다림_갈래:
+        xs = 본["기다림"][k]
+        if not xs:
+            continue
+        보임, 나머지 = xs[:5], xs[5:]
+        덧 = (lambda x: esc(받는_배차_글(x["기기"]) or (x["기기"] and _기기_글(x["기기"])) or "")) if k == "배차가 집기를 기다림" else (lambda x: "")
+        묶음들.append('<div class="ph"><h2>%s %d장</h2></div><ul class="rows2">%s</ul>%s'
+                    % (esc(k), len(xs), "".join(줄(x, 덧(x)) for x in 보임),
+                       '<details class="stay fold"><summary>나머지 %d장</summary><ul class="rows2">%s</ul></details>' % (len(나머지), "".join(줄(x, 덧(x)) for x in 나머지)) if 나머지 else ""))
+    기다림칸 = ('<section class="panel" aria-labelledby="h-wait"><div class="ph"><h2 id="h-wait">기다리는 것 %d장</h2>'
+              '<span class="hint">왜 기다리는지로 묶음 · 카드 머리말 선행과 시나리오 문서로 가른 것 — 같은 파일 겹침(시작점)은 배차만 압니다</span></div>%s</section>'
+              % (대기수, "".join(묶음들) or '<p class="none">대기 카드가 없습니다</p>'))
+    끝 = 본["끝"]
+
+    def 끝줄(x):
+        c = x["카드"]
+        if x["실제"] is not None and x["예상"]:
+            비교 = "%s · 크기 %s 예상 %s의 %.1f배" % (_분글(x["실제"]), c["크기"], _분글(x["예상"]), x["실제"] / x["예상"])
+        elif x["실제"] is not None:
+            비교 = "%s · 크기 %s 예상 없음" % (_분글(x["실제"]), c["크기"] or "모름")
+        else:
+            비교 = "걸린 시간 기록 없음"
+        return 줄(dict(x, 글=c.get("갱신", "")), esc(비교))
+    끝칸 = ('<section class="panel" aria-labelledby="h-done"><div class="ph"><h2 id="h-done">이번 주 끝난 것 %d장</h2>'
+           '<span class="hint">월요일부터 · 걸린 시간은 멈춘 시간을 뺀 진행 시간</span></div>%s</section>'
+           % (len(끝), ('<ul class="rows2">%s</ul>' % "".join(끝줄(x) for x in 끝[:5])
+                        + ('<details class="stay fold"><summary>나머지 %d장</summary><ul class="rows2">%s</ul></details>' % (len(끝) - 5, "".join(끝줄(x) for x in 끝[5:])) if len(끝) > 5 else ""))
+              if 끝 else '<p class="none">이번 주 끝난 카드가 없습니다</p>'))
+    멈춤칸 = ('<p class="meta">멈춘 카드 %d장 — 조치는 <a href="/todo">%s</a>에서 합니다</p>' % (본["멈춤"], esc(화면이름["todo"]))) if 본["멈춤"] else ""
+    칸반 = '<p class="meta">프로젝트별 칸반: %s</p>' % " · ".join('<a href="%s">%s</a>' % (esc(_주소(i["name"]), quote=True), esc(i["name"])) for i in items) if items else ""
+    return _셋_틀("work", "이 화면의 질문 — 지금 무엇이 돌고 있고, 무엇이 끝났고, 무엇이 기다리는가", 작업_한문장(본), sub,
+                 머리 + 도는칸 + 기다림칸 + 끝칸 + 멈춤칸 + 칸반, refresh=30)
+
+
+# ── 워크플로우 개선 — 어디가 자주 막히고, 고친 것이 효과가 있었는가 ──
+개선_주_수 = 4                 # 추세를 보는 주 수(이번 주 포함)
+_멈춤_맥락 = 40                # 멈춤 커밋의 카드 diff 맥락 줄 수 — 머리말 `단계:` 줄이 바뀌지 않아도 맥락으로 보이게
+
+
+def read_stop_events(project):
+    """카드 파일 이력에서 러너가 `멈춘종류:` 를 새로 쓴 때마다 한 줄 — `[{때(초), 카드, 종류, 단계}]`. 단계는 그 커밋의 머리말 `단계:` 줄
+    (바뀌었으면 새 값, 아니면 맥락의 값), 모르면 빈 글. 같은 카드·같은 때·같은 종류는 한 번만(`read_stop_kinds` 와 같은 셈). 못 읽으면 OSError."""
+    r = _전체_log(project, "--no-renames", "-p", "-U%d" % _멈춤_맥락, "--format=\x1e%at", "--", "docs/backlog", 앞=("-c", "core.quotepath=false"))
+    if r.returncode != 0:
+        raise OSError("커밋 이력을 읽지 못했다")
+    본, out = set(), []
+    for rec in r.stdout.split("\x1e")[1:]:
+        때, _, 몸 = rec.partition("\n")
+        for 조각 in re.split(r"(?m)^diff --git ", 몸)[1:]:
+            m = re.match(r"a/docs/backlog/(.+?)\.md b/", 조각)
+            if not m:
+                continue
+            종류, 새단계, 옛단계 = "", "", ""
+            for line in 조각.splitlines():
+                if line.startswith("+멈춘종류:"):
+                    종류 = re.sub(r"\s{2,}#.*$", "", line[len("+멈춘종류:"):]).strip()
+                elif line.startswith("+단계:"):
+                    새단계 = 새단계 or line[len("+단계:"):].strip()
+                elif line.startswith(" 단계:"):
+                    옛단계 = 옛단계 or line[len(" 단계:"):].strip()
+            if 종류 and (m.group(1), 때.strip(), 종류) not in 본:
+                본.add((m.group(1), 때.strip(), 종류))
+                out.append({"때": int(때.strip() or 0), "카드": m.group(1), "종류": 종류, "단계": re.sub(r"\s{2,}#.*$", "", 새단계 or 옛단계)})
+    return out
+
+
+def 멈춤_길(project):
+    """멈춤 사건의 `(판 함수, 계산)` — 판은 원격 끝·작업 사본 참조(`_판`)."""
+    def 판():
+        v = _판(project)
+        return None if v is None else (v,)
+    return 판, lambda: read_stop_events(project)
+
+
+def 멈춤_사건(project, 기다림=None):
+    """`read_stop_events` 를 뒤 계산에 올린 것 — `(사건들, 낡음)`. 처음이면 `계산중`. git 저장소가 아니면(판이 없으면) 읽을 이력이 없다 — git 을 띄우지 않고 빈 목록."""
+    if _판(project) is None:
+        return [], None
+    return 뒤값(("멈춤사건", os.path.abspath(project)), *멈춤_길(project), 기다림)
+
+
+def _주_시작들(today, n=개선_주_수):
+    월 = today - dt.timedelta(days=today.weekday())
+    return [월 - dt.timedelta(days=7 * i) for i in range(n - 1, -1, -1)]
+
+
+개선_견줌_최소 = 5              # 견주는 두 주 가운데 하나라도 이보다 적으면 「견주기엔 적음」
+
+
+def 개선_자료(사건들, today):
+    """멈춤 사건 → 지난 `개선_주_수` 주(이번 주 포함, 월요일부터)의 `{"주": [월요일], "주상태": [끝남·진행 중·기록 전], "합": n,
+    "종류": [{종류, 수, 주별, 추세, 사례}], "단계": [(단계 이름, 수)]}`.
+    추세는 끝난 주 가운데 멈춘종류 기록이 있던 주(첫 기록이 든 주부터)의 마지막 주를 그 앞 주와 견준 것 — 「늘어남」·「줄어듦」·「그대로」.
+    이번 주는 진행 중이라 막대만 그리고 견주지 않는다. 견줄 주가 둘이 안 되거나 두 주 가운데 하나라도 `개선_견줌_최소` 건 미만이면 「견주기엔 적음」."""
+    주 = _주_시작들(today)
+    초 = [dt.datetime.combine(월, dt.time()).timestamp() for 월 in 주]
+    처음 = min((x["때"] for x in 사건들), default=None)
+    주상태 = ["진행 중" if i == len(주) - 1 else "기록 전" if 처음 is None or 초[i] + 7 * 86400 <= 처음 else "끝남" for i in range(len(주))]
+    안 = [x for x in 사건들 if x["때"] >= 초[0]]
+    종류 = {}
+    for x in 안:
+        z = 종류.setdefault(x["종류"], {"종류": x["종류"], "수": 0, "주별": [0] * len(주), "사례": []})
+        z["수"] += 1
+        z["주별"][max(i for i, t in enumerate(초) if x["때"] >= t)] += 1
+        if x["카드"] not in z["사례"] and len(z["사례"]) < 3:
+            z["사례"].append(x["카드"])
+    견줄 = [i for i, st in enumerate(주상태) if st == "끝남"]
+    for z in 종류.values():
+        if len(견줄) < 2:
+            z["추세"] = "견주기엔 적음"
+            continue
+        앞, 뒤 = z["주별"][견줄[-2]], z["주별"][견줄[-1]]
+        z["추세"] = ("견주기엔 적음" if min(앞, 뒤) < 개선_견줌_최소 else "늘어남" if 뒤 > 앞 else "줄어듦" if 뒤 < 앞 else "그대로")
+    단계 = {}
+    for x in 안:
+        자리, 이름 = 단계_자리(x["단계"])
+        k = ("%s %s" % (열세_단계[자리 - 1], 이름)) if 자리 else "단계 기록 없음"
+        단계[k] = 단계.get(k, 0) + 1
+    차례 = lambda k: (열세_단계.index(k.split()[0]) if k.split()[0] in 열세_단계 else 99)  # noqa: E731
+    return {"주": 주, "주상태": 주상태, "합": len(안), "종류": sorted(종류.values(), key=lambda z: (-z["수"], z["종류"])),
+            "단계": sorted(단계.items(), key=lambda kv: (차례(kv[0]), kv[0]))}
+
+
+def _장수(글):
+    """`signals_지표` 의 「N장 중 M장」 → `(N, M)`. 아니면 None."""
+    m = re.fullmatch(r"(\d+)장 중 (\d+)장", 글 or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+개선_표본_최소 = 20             # 지표 타일이 좋아짐·나빠짐을 말하는 최소 표본(카드 수) — 양쪽 다
+개선_차이_최소 = 5              # 비율 차이가 이보다 작으면(%p) 「비슷함」
+
+
+def 지표_견줌(값, 앞값, 수, 앞수, 높을수록, 차이_최소=개선_차이_최소):
+    """회고 지표 하나를 직전 기간과 견준 `(판단, 글)` — 판단은 좋아짐·나빠짐·비슷함·견주기엔 적음·견줄 값 없음. `수`·`앞수` 는 표본 카드 수."""
+    a, z = _수치(앞값), _수치(값)
+    if a is None or z is None:
+        return "견줄 값 없음", "견줄 값 없음 — 직전 30일 %s" % 앞값
+    if (수 or 0) < 개선_표본_최소 or (앞수 or 0) < 개선_표본_최소:
+        return "견주기엔 적음", "견주기엔 적음 — 직전 30일 %s(%s장), 양쪽 %d장 이상일 때 견줍니다" % (앞값, 앞수 if 앞수 is not None else "—", 개선_표본_최소)
+    if abs(z - a) < 차이_최소:
+        return "비슷함", "비슷함 — 직전 30일 %s(%d장)" % (앞값, 앞수)
+    좋음 = (z > a) == 높을수록
+    return ("좋아짐" if 좋음 else "나빠짐"), "%s — 직전 30일 %s(%d장)" % ("좋아짐" if 좋음 else "나빠짐", 앞값, 앞수)
+
+
+def 제안_수(제안들):
+    """회고 제안 묶음을 한 상태로 센다 — 미검토(판정 없는 출처가 있음) > 채택(반영함·작게 반영·카드로 이음) > 넘김 > 지켜봄."""
+    수 = {"미검토": 0, "채택": 0, "넘김": 0, "지켜봄": 0}
+    for z in 제안들:
+        판정들 = [s["판정"] or "" for s in z.get("출처상태") or []]
+        if z.get("미검토수"):
+            수["미검토"] += 1
+        elif z.get("채택") or any(p.startswith(("반영함", "작게 반영")) for p in 판정들):
+            수["채택"] += 1
+        elif "넘김" in 판정들:
+            수["넘김"] += 1
+        else:
+            수["지켜봄"] += 1
+    return 수
+
+
+def 개선_한문장(개선, 미검토=None):
+    """워크플로우 개선 맨 위 답 한 문장 — 지난 몇 주 멈춤 합과 가장 많은 까닭, 미검토 회고 제안 수."""
+    if 개선 is None:
+        말 = "멈춘 기록을 아직 읽는 중입니다"
+    elif not 개선["합"]:
+        말 = "지난 %d주 동안 러너가 멈춘 기록이 없습니다" % 개선_주_수
+    elif 개선["종류"][0]["종류"] == "기타":                 # 「기타」는 까닭이 아니다 — 갈래를 더 나눠야 한다는 신호로 말하고, 갈린 것 가운데 첫째를 덧붙인다
+        갈린 = [z for z in 개선["종류"] if z["종류"] != "기타"]
+        말 = ("지난 %d주 멈춤 %d건 가운데 %d건이 「기타」로 남아 까닭이 갈리지 않았습니다" % (개선_주_수, 개선["합"], 개선["종류"][0]["수"])
+             + (" — 갈린 것 가운데 가장 많은 것은 %s(%d건)" % (갈린[0]["종류"], 갈린[0]["수"]) if 갈린 else ""))
+    else:
+        첫 = 개선["종류"][0]
+        말 = ("지난 %d주 멈춤 %d건 가운데 %d건이 한 가지 까닭 — %s" % (개선_주_수, 개선["합"], 첫["수"], 첫["종류"]) if len(개선["종류"]) > 1
+             else "지난 %d주 멈춤 %d건이 모두 한 가지 까닭 — %s" % (개선_주_수, 개선["합"], 첫["종류"]))
+    if 미검토:
+        말 += ". 아직 보지 않은 회고 제안이 %d묶음입니다" % 미검토
+    return 말
+
+
+def 변경_줄들(items, 회고변경, today):
+    """워크플로우 변경 표(`workflows/metrics/워크플로우-변경.md`)가 있는 프로젝트의 줄 — 새것이 위. 줄마다 결과 한 줄:
+    7일이 안 지났으면 「아직 견줄 만큼 쌓이지 않음」, 회고(30일)가 전·뒤 값을 낸 줄은 그 값과 판정, 보드가 재지 않는 지표면 그렇다고, 30일보다 오래면 회고 화면으로.
+    변경 표가 있는 프로젝트가 하나도 없으면 None. 표는 작업 사본에서 읽는다(회고 화면과 같다 — git 없음)."""
+    out, 있음 = [], False
+    견줌 = {(x.get("프로젝트"), x["날짜"], x["변경"]): x for x in 회고변경 or []}
+    for item in items:
+        try:
+            with open(os.path.join(item["path"], _변경표_경로), encoding="utf-8") as f:
+                줄들, _ = _변경표_읽기(f.read())
+        except (OSError, UnicodeDecodeError):
+            continue
+        있음 = True
+        for x in 줄들:
+            d = _날짜(x["날짜"])
+            if not d:
+                결과, 판정 = "날짜를 읽지 못함", ""
+            else:
+                일 = (today - dt.datetime.strptime(x["날짜"], "%Y-%m-%d").date()).days
+                y = 견줌.get((item["name"], x["날짜"], x["변경"]))
+                if 일 < 7:
+                    결과, 판정 = "아직 견줄 만큼 쌓이지 않음 (%d일 지남)" % max(0, 일), ""
+                elif y and y["판정"] != "—":
+                    결과, 판정 = "%s 전 %s → 뒤 %s" % (y["아는지표"][0], y["전"], y["뒤"]), y["판정"]
+                elif not x["아는지표"]:
+                    결과, 판정 = "겨냥한 지표를 보드가 재지 않음", ""
+                elif 일 > 29:
+                    결과, 판정 = "30일보다 오래됨 — 회고 화면에서 기간을 골라 견줌", ""
+                else:
+                    결과, 판정 = "아직 견줄 만큼 쌓이지 않음", ""
+            out.append(dict(x, 프로젝트=item["name"], 결과=결과, 판정=판정))
+    return sorted(out, key=lambda x: x["날짜"], reverse=True) if 있음 else None
+
+
+def render_workflow(items, 개선, 회고, 변경, 낡음글="", 오류=()):
+    """「워크플로우 개선」 — 질문은 「워크플로우의 어디가 자주 막히고, 고친 것이 효과가 있었는가」. 맨 위 답 한 문장(`개선_한문장`),
+    회고(30일)의 지표 두 칸, 멈춘 종류별 건수와 주별 막대·추세, 멈춘 단계, 회고 제안 수와 판정 고리(기존 회고 화면), 워크플로우 변경 표와 결과, 옛 화면 고리.
+    `개선` 이 None 이면 멈춘 기록을 아직 못 읽은 것, `회고` 가 None 이면 회고 자료가 아직 없는 것."""
+    esc = html.escape
+    제안 = 제안_수(회고["제안"]) if 회고 else None
+    답 = 개선_한문장(개선, 제안 and 제안["미검토"])
+    sub = esc("멈춤은 모든 프로젝트 카드 이력의 「멈춘종류」, 회고는 지난 30일")
+    body = '<p class="sg-hint">%s</p>' % esc(낡음글) if 낡음글 else ""
+    if 회고:
+        지, 앞 = 회고["지표"], 회고["앞지표"]
+
+        def 칸(이름, 값, 앞값, 수글, 앞수글, 높을수록, 차이_최소=개선_차이_최소, 단위=""):
+            지금, 직전 = _장수(수글) if isinstance(수글, str) else 수글, _장수(앞수글) if isinstance(앞수글, str) else 앞수글
+            판단, 판 = 지표_견줌(값, 앞값, 지금 and 지금[0], 직전 and 직전[0], 높을수록, 차이_최소)
+            cls = {"좋아짐": "good", "나빠짐": "bad", "비슷함": "mid"}.get(판단, "")
+            분수 = (" — %d장 가운데 %d장" % 지금 if 지금[1] is not None else " — 카드 %d장 평균" % 지금[0]) if 지금 else ""
+            return ('<div class="tile2 %s"><span class="l">%s</span><span class="v">%s%s</span><span class="j">%s<br>%s</span></div>'
+                    % (cls, esc(이름), esc(값), esc(단위), esc(분수.lstrip(" —")) or "표본 없음", esc(판)))
+        개입수 = (지["손커밋표본"][1], None) if 지.get("손커밋표본") else None
+        앞개입수 = (앞["손커밋표본"][1], None) if 앞.get("손커밋표본") else None
+        body += '<div class="tiles2">%s%s%s</div>' % (
+            칸("반려 없이 통과", 지["통과"], 앞["통과"], 지.get("통과수"), 앞.get("통과수"), True),
+            칸("자동 병합", 지["자동"], 앞["자동"], 지.get("자동수"), 앞.get("자동수"), True),
+            칸("카드당 사람 개입", 지["개입"], 앞["개입"], 개입수, 앞개입수, False, 차이_최소=0.2, 단위="회" if 지["개입"] != "—" else ""))
+    if 개선 is None:
+        body += '<section class="panel"><div class="ph"><h2>멈춘 종류</h2></div><p class="none">%s</p></section>' % esc(처음_계산중)
+    else:
+        주글 = [w.strftime("%m-%d") for w in 개선["주"]]
+        가장 = max([n for z in 개선["종류"] for n in z["주별"]] + [1])
+
+        상태 = 개선["주상태"]
+        주이름 = ["이번 주(진행 중)" if st == "진행 중" else "%s 주%s" % (w, " · 기록 전" if st == "기록 전" else "") for w, st in zip(주글, 상태)]
+
+        def 막대(z):
+            return '<div class="wbars" role="img" aria-label="%s">%s</div>' % (
+                esc(" · ".join("%s %s" % (이름, "기록 전" if st == "기록 전" else "%d건" % n) for 이름, st, n in zip(주이름, 상태, z["주별"]))),
+                "".join('<span title="%s"><i class="%s" style="height:%d%%"></i>%s</span>'
+                        % (esc(이름), "z" if not n or st == "기록 전" else "now" if st == "진행 중" else "", max(4, n * 100 // 가장),
+                           "—" if st == "기록 전" else ("%d*" % n if st == "진행 중" else "%d" % n)) for 이름, st, n in zip(주이름, 상태, z["주별"])))
+        줄 = "".join('<div class="wk"><div class="nm">%s<small>%s</small></div>%s<div class="w">%d건 · %s</div></div>'
+                    % (esc(z["종류"]), esc(_멈춤_처방.get(z["종류"], "분류 없음") + " · 예: " + ", ".join(z["사례"])), 막대(z), z["수"],
+                       esc({"늘어남": "↑ 늘어남", "줄어듦": "↓ 줄어듦", "그대로": "→ 그대로"}.get(z["추세"], z["추세"]))) for z in 개선["종류"])
+        body += ('<section class="panel" aria-labelledby="h-kind"><div class="ph"><h2 id="h-kind">멈춘 종류 — 지난 %d주 %d건</h2>'
+                 '<span class="hint">막대는 주마다(%s 주부터, 별표는 진행 중인 이번 주) · 추세는 끝난 마지막 주를 그 앞 주와 견준 것 — 어느 쪽이든 %d건 미만이면 견주지 않음</span></div>%s</section>'
+                 % (개선_주_수, 개선["합"], esc(주글[0]), 개선_견줌_최소, 줄 or '<p class="none">멈춘 기록이 없습니다</p>'))
+        if 개선["단계"]:
+            큰 = max(n for _, n in 개선["단계"])
+            body += ('<section class="panel" aria-labelledby="h-stage"><div class="ph"><h2 id="h-stage">어느 단계에서 멈추나</h2>'
+                     '<span class="hint">멈춘 때 카드 머리말의 단계</span></div>%s</section>'
+                     % "".join('<div class="hb"><span>%s</span><div class="tr"><i style="width:%d%%"></i></div><b>%d</b></div>' % (esc(k), n * 100 // 큰, n)
+                               for k, n in 개선["단계"]))
+    if 제안 is not None:
+        합 = sum(제안.values())
+        색 = {"미검토": "c-stop", "채택": "c-done", "넘김": "c-left", "지켜봄": "c-hold"}
+        글 = " · ".join("%s %d" % kv for kv in 제안.items())
+        막대 = ('<div class="bar4" role="img" aria-label="%s">%s</div>' % (esc(글), "".join(
+            '<i class="sw %s" style="width:%d%%;height:100%%;border-radius:0"></i>' % (색[k], n * 100 // 합) for k, n in 제안.items() if n)) if 합 else "")
+        body += ('<section class="panel" aria-labelledby="h-prop"><div class="ph"><h2 id="h-prop">회고 제안 — 지난 30일 %d묶음</h2>'
+                 '<a href="/retro?period=30">%s</a></div><div class="note2">%s<p class="meta">%s — 판정(반영함·작게 반영·넘김·지켜봄)은 회고 화면에서 합니다</p></div></section>'
+                 % (합, "미검토 %d묶음 보고 판정하기" % 제안["미검토"] if 제안["미검토"] else "회고 화면", 막대, esc(글)))
+    else:
+        body += '<section class="panel"><div class="ph"><h2>회고 제안</h2><a href="/retro?period=30">회고 화면</a></div><p class="none">%s</p></section>' % esc(처음_계산중)
+    if 변경 is not None:
+        판수 = {k: sum(1 for x in 변경 if x["판정"] == k) for k in ("기대대로", "반대로", "변화 없음")}
+
+        def 효과(x):
+            return ('<div class="ef2"><span class="d">%s</span><span class="w"><span class="pj2">%s</span>%s</span><span class="r">%s%s<small>겨냥: %s · 기대: %s</small></span></div>'
+                    % (esc(x["날짜"]), esc(x["프로젝트"]), esc(_자름(x["변경"], 900, 13)),
+                       '<span class="st %s">%s</span> ' % ("st-ok" if x["판정"] == "기대대로" else "st-stop" if x["판정"] == "반대로" else "st-rest", esc(x["판정"])) if x["판정"] else "",
+                       esc(x["결과"]), esc(x["지표"]), esc(x["기대"])))
+        body += ('<section class="panel" aria-labelledby="h-chg"><div class="ph"><h2 id="h-chg">바꾼 것의 효과 — 변경 %d건</h2><span class="hint">%s</span></div>%s%s</section>'
+                 % (len(변경), esc("기대대로 %d · 반대로 %d · 변화 없음 %d · 나머지는 아직 견줄 수 없음" % (판수["기대대로"], 판수["반대로"], 판수["변화 없음"])),
+                    "".join(효과(x) for x in 변경[:6]) or '<p class="none">변경 표에 줄이 없습니다</p>',
+                    '<details class="stay fold"><summary>나머지 %d건</summary>%s</details>' % (len(변경) - 6, "".join(효과(x) for x in 변경[6:])) if len(변경) > 6 else ""))
+    else:
+        body += '<p class="meta">워크플로우 변경 표(workflows/metrics/워크플로우-변경.md)가 있는 프로젝트가 없습니다.</p>'
+    body += "".join('<p class="why">%s</p>' % esc(x) for x in 오류)
+    body += ('<p class="meta">자세히: <a href="/retro">%s</a> · <a href="/improve">%s</a> · <a href="/signals">%s</a> · <a href="/timeline">%s</a></p>'
+             % tuple(esc(화면이름[k]) for k in ("retro", "improve", "usage", "timeline")))
+    return _셋_틀("wf", "이 화면의 질문 — 워크플로우의 어디가 자주 막히고, 고친 것이 효과가 있었는가", 답, sub, body)
+
+
 쓰기_상한 = 64 * 1024
 
 
@@ -11098,6 +12383,63 @@ class 보드서버(작업파일서버):
             with 뒤_살핌() as 모은:
                 막대 = _잠깐저장("timeline", items, {"시작": 시작, "끝": 끝, "분": now.strftime("%Y-%m-%d %H:%M")}, lambda: read_timeline(items, 시작, 끝, now))
             self._그리기(render_timeline(막대, 시작, 끝, now, 까닭, 고른, 카드, 프로젝트).replace("<main>", "<main>" + 살핌_줄(모은), 1))
+            return
+        if path == "/map":
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            고른, sc = ((qs.get(k) or [""])[0].strip() for k in ("p", "sc"))
+            rows = [project_row(p) for p in items]
+            item = next((i for i in items if i["name"] == 고른), None) or (items[0] if items else None)
+            오류 = "보는 목록에 없는 프로젝트 — %s" % 고른 if 고른 and item is not None and item["name"] != 고른 else ""
+            cards = rows[items.index(item)]["카드"] if item is not None else []
+            자료 = 모양 = None
+            with 뒤_살핌() as 모은:
+                try:
+                    if item is not None:
+                        자료 = 지도_자료(item["path"])[0]
+                        모양 = 지도_모양(자료, cards)
+                except 계산중:
+                    pass
+                except Exception as e:                       # noqa: BLE001 — 문서를 못 읽어도 화면은 뜬다
+                    오류 = "시나리오 문서를 읽지 못했다 — %s" % (str(e) or type(e).__name__)
+            self._그리기(render_map(item, items, 모양, 자료, sc, cards, 살핌_글(모은), 오류), 틀=(items, rows, my_turns(rows, all_turns(items))))
+            return
+        if path == "/work":
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            고른, 기기 = ((qs.get(k) or [""])[0].strip() for k in ("p", "m"))
+            rows = [project_row(p) for p in items]                    # 카드는 요청마다 새로 읽는다(전체 현황과 같다)
+            지도들 = {}
+            with 뒤_살핌() as 모은:
+                for i in items:
+                    try:
+                        지도들[i["name"]] = {x["번호"]: x for x in 지도_자료(i["path"])[0]["시나리오"]}
+                    except Exception:                                # noqa: BLE001 — 못 읽은 프로젝트는 요소 종류를 모르는 채로 가른다
+                        pass
+            self._그리기(render_work(items, 작업_자료(items, rows, 지도들=지도들), 고른, 기기, 낡음글=살핌_글(모은)),
+                         틀=(items, rows, my_turns(rows, all_turns(items))))
+            return
+        if path == "/workflow":
+            today = dt.date.today()
+            사건, 오류, 읽은 = [], [], 0
+            회고 = None
+            with 뒤_살핌() as 모은:
+                for i in items:
+                    try:
+                        사건 += 멈춤_사건(i["path"])[0]
+                        읽은 += 1
+                    except 계산중:
+                        pass
+                    except Exception as e:                           # noqa: BLE001
+                        오류.append("%s: 멈춘 기록을 못 읽음 — %s" % (i["name"], str(e) or type(e).__name__))
+                try:
+                    (회고, 까닭), _ = _비용품질("retro", items, _비용품질_인자({"period": ["30"]}))
+                    오류 += list(회고.get("오류") or []) + ([까닭] if 까닭 else [])
+                except 계산중:
+                    회고 = None
+                except Exception as e:                               # noqa: BLE001
+                    회고 = None
+                    오류.append("회고 자료를 못 읽음 — %s" % (str(e) or type(e).__name__))
+            개선 = 개선_자료(사건, today) if 읽은 or not items else None
+            self._그리기(render_workflow(items, 개선, 회고, 변경_줄들(items, (회고 or {}).get("변경", {}).get("줄"), today), 살핌_글(모은), 오류))
             return
         if path in ("/", "/todo"):
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
