@@ -47,7 +47,8 @@ the scenario's 「확인 필요」 section — that is how they reach the human.
 1. Read the conversation record and every registered material end to end before
    writing anything.
 2. List the actors and the outcomes each one wants. An outcome the material never
-   mentions is not yours to invent.
+   mentions is not yours to invent. Fill the header rows 「행위자」, 「외부」 and
+   「선행 시나리오」 as comma lists; write `없음` when there is none.
 3. Cut scenarios **vertically**: one scenario is one thing a user does from start
    to finish, crossing whatever layers it needs. A scenario that is one layer only
    (just a screen, just an API) is not a scenario — fold it into the one it serves.
@@ -62,7 +63,8 @@ the scenario's 「확인 필요」 section — that is how they reach the human.
    {what a person does to check}」.
 6. Break the scenario into **elements**, `E-1`, `E-2`, … Each element is a piece a
    person could open and try. Give each one the minutes a person would need by
-   hand, and mark which elements must come before which.
+   hand, and mark which elements must come before which. An element in another
+   scenario is written `SC-08/E-1`. Fill 「종류」 for every element no card carries.
 7. For every element, write its functions as `F-1`, `F-2`, …: what a person does,
    what comes back, and the rule that must hold. Then the situations the happy
    path hides (empty, invalid input, no permission, failure) and the values the
@@ -84,8 +86,8 @@ reads the scenario and the drafts together and approves both once.
   **observable behaviour**; an element a person does in under **30 minutes** is
   grouped with a neighbour into one card; order follows the element's 선행.
   When the scenario has **no elements, no drafts**. An element the human does
-  and no card carries (a live demonstration, say) gets the letters `(카드 아님)` in
-  a cell of its row other than the first, and gets no draft (no draft for it);
+  and no card carries (a live demonstration, say) gets `(카드 아님)` in its 「종류」
+  cell, as the template shows, and gets no draft (no draft for it);
   approval counts every other element. When an element is a
   **layer slice** (just a screen, just an API), write no draft — fix that element
   in the scenario instead.
@@ -98,7 +100,10 @@ reads the scenario and the drafts together and approves both once.
   **drop the (겹침) mark** — the table's `E-1, E-13(겹침)` becomes `선행: E-1, E-13`. The
   dispatcher compares each piece with a card's `요소:` letter for letter, so a piece
   that still carries the mark never matches and the card is never picked up.
-  Expand ranges (`E-2~E-4`) too. Do not write 단계·시작·누적·멈춘이유 — the runner does.
+  Expand ranges (`E-2~E-4`) too. Keep another scenario's element as `SC-08/E-1`.
+  A card that must wait for a `(카드 아님)` element lists it in `선행:` as is; the card
+  is not lifted until a person confirms that element done by writing `끝 YYYY-MM-DD`
+  at the end of its 「종류」 cell. Do not write 단계·시작·누적·멈춘이유 — the runner does.
   Do not put a comment after a header value.
 - Section `완료 조건`: copy the acceptance criteria this card fills **word for word**.
   Changing the wording makes the scenario and the card say different things.
@@ -122,7 +127,7 @@ reads the scenario and the drafts together and approves both once.
 
 # Pre-approval checks
 
-Before the human is asked to approve, run five checks yourself and leave the result
+Before the human is asked to approve, run six checks yourself and leave the result
 in the scenario's 「승인 전 점검」 section. Before you raise any question, see
 whether the workflow and the project goal already answer it.
 
@@ -139,6 +144,9 @@ whether the workflow and the project goal already answer it.
    change the same place are linked: one goes into the other's 선행 marked `(겹침)`.
    Where the place is unknown write `모름` and treat that element as overlapping
    every other element of the same project.
+6. **지도 칸** — 「행위자」 and 「외부」 are not blank (`없음` when there is none), every
+   name in 「외부」 is a row of `docs/plan/외부.md`, and every element without a card
+   has its 「종류」.
 
 For each check write what you looked at, what it caught, and how you handled it
 (reflected in the scenario, or raised in 「확인 필요」). When nothing was caught write
@@ -175,6 +183,9 @@ lives at a path that depends on where this definition is installed:
 
 `docs/plan/README.md` — the index: one line per scenario with its state
 (초안 · 확정 · 구현 중 · 완료) and the issues that carry it.
+
+`docs/plan/외부.md` — one per project, from `외부.template.md` beside the scenario
+template. Write or update it in the same round as the scenario.
 
 Card drafts in `docs/backlog/` — one per element or group, `상태: 아이디어`, as
 under Card drafts. Approval, not you, moves a draft to 대기.

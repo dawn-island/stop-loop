@@ -631,42 +631,200 @@ def flaky_section(state):
         "- %s (처음 실패, 다시 돌리니 통과)" % c for c in cmds)
 
 
+def _commit_tree(project, sha):
+    """커밋 `sha` 를 꺼낸 임시 작업 폴더 `(base_wd, holder, error)`. 못 만들면 `error` 에 git 이 낸 마지막 줄 —
+    예외를 내지 않는다. 쓴 뒤에는 `_drop_tree(project, base_wd, holder)` 로 치운다."""
+    holder = tempfile.mkdtemp(prefix="stoploop-base-")
+    base_wd = os.path.join(holder, "base")
+    add = subprocess.run(["git", "worktree", "add", "-q", "--detach", base_wd, sha],
+                         cwd=project, capture_output=True, text=True)
+    if add.returncode:
+        return base_wd, holder, ((add.stderr.strip().splitlines() or add.stdout.strip().splitlines()
+                                  or ["git worktree add 실패"])[-1])
+    # 카드 작업 폴더가 받는 준비물 링크를 기준 가지 판에도 같은 규칙으로 잇는다 — 없으면 도구를 못 찾아
+    # 카드 탓 실패가 「기준 가지에서도 실패」로 갈린다. 규칙을 한 곳(carry_in)에 둔다.
+    carry_in(project, base_wd)
+    return base_wd, holder, None
+
+
+def _drop_tree(project, base_wd, holder):
+    rm = subprocess.run(["git", "worktree", "remove", "--force", base_wd],
+                        cwd=project, capture_output=True, text=True)
+    shutil.rmtree(holder, ignore_errors=True)
+    if rm.returncode:
+        subprocess.run(["git", "worktree", "prune"], cwd=project, capture_output=True)
+
+
+def _rerun_cfg(failed, models_cfg, holder, full=False):
+    """임시 판에서 `failed` 의 명령만 다시 돌릴 설정. 카드 값을 그대로 주면 카드 DB 위에서 기준 가지를 돌린다 —
+    판마다 다른 임시 폴더 이름을 준다."""
+    cmds = {x["cmd"] for x in failed}
+    print("       기준 가지 판에서 실패한 검사 %d개를 다시 돈다" % len(cmds), flush=True)
+    return dict({"_checks": [c for c in models_cfg.get("_checks") or [] if c["cmd"] in cmds],
+                 "_card": os.path.basename(holder)}, **({"_full": True} if full else {}))
+
+
+def _failures_at(project, sha, failed, models_cfg, full=False):
+    """커밋 `sha` 를 꺼낸 임시 작업 폴더에서 `failed` 의 명령만 다시 돌린다. `(still, error)`.
+
+    `still` 은 거기서도 실패한 `machine_checks` 항목(`full` 이면 항목마다 전체 출력 `out`), `error` 는 None 또는
+    판을 만들지 못했을 때 git 이 낸 마지막 줄. 예외를 내지 않고, 끝나면 임시 판을 치운다.
+    """
+    base_wd, holder, error = _commit_tree(project, sha)
+    try:
+        if error:
+            return [], error
+        _, still = machine_checks(base_wd, _rerun_cfg(failed, models_cfg, holder, full))
+        return still, None
+    finally:
+        _drop_tree(project, base_wd, holder)
+
+
 def classify_failures(project, base_sha, failed, models_cfg):
     """실패한 검사만 기준 가지 판에서 다시 돌려 가른다 — 10 인계의 기계 검사 실패용.
 
     `{"base": 기준 가지에서도 실패한 항목, "card": 합친 판에서만 실패한 항목, "error": None|문자열}`.
     기준 가지 판은 `base_sha` 를 그대로 꺼낸 임시 작업 폴더(카드 변경 없음)이고 끝나면 치운다.
     판을 만들지 못하면 `error` 에 git 이 낸 마지막 줄을 담고 예외를 내지 않는다.
+    임시 판은 `_failures_at` 과 같은 `_commit_tree` 로 만들지만 `machine_checks` 는 여기서 직접 부른다 —
+    부른 함수 이름으로 10 자리를 알아보는 시험 가짜(`bin/test_stop_and_touch.py` `_install_real_gate_only`)가 있다.
     """
     out = {"base": [], "card": [], "error": None}
-    holder = tempfile.mkdtemp(prefix="stoploop-base-")
-    base_wd = os.path.join(holder, "base")
+    base_wd, holder, error = _commit_tree(project, base_sha)
     try:
-        add = subprocess.run(["git", "worktree", "add", "-q", "--detach", base_wd, base_sha],
-                             cwd=project, capture_output=True, text=True)
-        if add.returncode:
-            out["error"] = ((add.stderr.strip().splitlines() or add.stdout.strip().splitlines()
-                             or ["git worktree add 실패"])[-1])
+        if error:
+            out["error"] = error
             return out
-        # 카드 작업 폴더가 받는 준비물 링크를 기준 가지 판에도 같은 규칙으로 잇는다 — 없으면 도구를 못 찾아
-        # 카드 탓 실패가 「기준 가지에서도 실패」로 갈린다. 규칙을 한 곳(carry_in)에 둔다.
-        carry_in(project, base_wd)
-        cmds = {x["cmd"] for x in failed}
-        print("       기준 가지 판에서 실패한 검사 %d개를 다시 돈다" % len(cmds), flush=True)
-        # 카드 값을 그대로 주면 카드 DB 위에서 기준 가지를 돌린다 — 판마다 다른 임시 폴더 이름을 준다.
-        _, still = machine_checks(base_wd, {"_checks": [c for c in models_cfg.get("_checks") or []
-                                                        if c["cmd"] in cmds],
-                                            "_card": os.path.basename(holder)})
+        _, still = machine_checks(base_wd, _rerun_cfg(failed, models_cfg, holder))
         also = {x["cmd"] for x in still}
         out["base"] = [x for x in failed if x["cmd"] in also]
         out["card"] = [x for x in failed if x["cmd"] not in also]
         return out
     finally:
-        rm = subprocess.run(["git", "worktree", "remove", "--force", base_wd],
-                            cwd=project, capture_output=True, text=True)
-        shutil.rmtree(holder, ignore_errors=True)
-        if rm.returncode:
-            subprocess.run(["git", "worktree", "prune"], cwd=project, capture_output=True)
+        _drop_tree(project, base_wd, holder)
+
+
+def failed_test_names(out):
+    """검사 출력의 pytest 요약 줄(`FAILED <이름> - …`·`ERROR <이름> - …`·`ERROR <이름>`)에서 시험 이름 집합.
+    그런 줄이 없으면 빈 집합 — 이름을 못 뽑은 것이다."""
+    names = set()
+    for line in (out or "").splitlines():
+        for head in ("FAILED ", "ERROR "):
+            if line.startswith(head):
+                name = line[len(head):].split(" - ", 1)[0].strip()
+                if name:
+                    names.add(name)
+    return names
+
+
+def _fork_point(project, sha):
+    """카드 가지(HEAD)가 `sha` 와 갈라진 지점. 못 구하면 None."""
+    r = subprocess.run(["git", "merge-base", "HEAD", sha], cwd=project, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+BASE_KIND = "기준 가지 실패"
+FIXED_KIND = "기준 가지에서 고쳐짐"
+
+
+def split_base_failures(root, project, stable, models_cfg):
+    """07 게이트의 안정 실패를 시험 이름 단위로 가른다 —
+    `{"card": [항목], "base": [{"cmd","tests"}], "fixed": [{"cmd","tests"}], "sha": 최신 판|None, "fork": 갈라진 지점|None}`.
+
+    검사마다 전체 출력(`out`)에서 실패한 시험 이름을 뽑는다. 이름이 모두 원격 기준 가지 최신 판(`start_point`)에서도 실패하면
+    「기준 가지 실패」, 최신 판에선 통과하는 이름이 남았고 그 이름이 모두 카드 가지가 갈라진 지점에서 실패하면
+    「기준 가지에서 고쳐짐」, 그 밖은 카드 탓이다. 이름을 못 뽑거나, 원격이 없거나 못 읽거나, 판을 못 만들면 카드 탓이다 —
+    카드가 깬 시험을 통과시키는 쪽으로 틀리지 않는다. `card` 항목은 처음 실패 그대로다.
+    """
+    res = {"card": [], "base": [], "fixed": [], "sha": None, "fork": None}
+    named = []
+    for x in stable:
+        # 이름은 전체 출력에서만 뽑는다. 잘린 tail 로 물러나면 그 밖의 카드 실패가 빠져 기준 가지 탓으로 넘어간다 —
+        # 전체 출력이 없으면 이름을 못 뽑은 것과 같이 카드 탓이다(부르는 쪽이 `_full` 을 빠뜨려도 여기서 막는다).
+        names = failed_test_names(x["out"]) if "out" in x else set()
+        (named if names else res["card"]).append((x, names) if names else x)
+    if not named:
+        return res
+
+    def give_up(why, items):
+        if why:
+            print("       ! 기준 가지 판에서 가르지 못했다 — 카드 탓으로 본다: %s" % why, flush=True)
+        res["card"] += [x for x, _ in items]
+        return res
+
+    try:
+        sha = start_point(root)
+    except SystemExit as e:
+        return give_up(str(e).splitlines()[0] if str(e) else "원격을 읽지 못했다", named)
+    if not sha:
+        return give_up(None, named)
+    res["sha"] = sha
+
+    def run_at(at, items):
+        try:
+            still, err = _failures_at(project, at, [x for x, _ in items], models_cfg, full=True)
+        except OSError as e:
+            return None, str(e)
+        return {y["cmd"]: failed_test_names(y.get("out", y["tail"])) for y in still}, err
+
+    at_base, err = run_at(sha, named)
+    if err:
+        return give_up(err, named)
+    rest = []                                # (항목, 이름, 기준 가지에서도 실패한 이름, 남은 이름)
+    for x, names in named:
+        also = names & at_base.get(x["cmd"], set())
+        if also == names:
+            res["base"].append({"cmd": x["cmd"], "tests": sorted(names)})
+        else:
+            rest.append((x, names, also, names - also))
+    if rest:
+        fork = _fork_point(project, sha)
+        if not fork or fork == sha:
+            return give_up(None if fork else "갈라진 지점을 못 구했다", [(x, n) for x, n, _, _ in rest])
+        res["fork"] = fork
+        at_fork, err = run_at(fork, [(x, n) for x, n, _, _ in rest])
+        if err:
+            return give_up(err, [(x, n) for x, n, _, _ in rest])
+        for x, names, also, left in rest:
+            if left <= at_fork.get(x["cmd"], set()):
+                if also:
+                    res["base"].append({"cmd": x["cmd"], "tests": sorted(also)})
+                res["fixed"].append({"cmd": x["cmd"], "tests": sorted(left)})
+            else:
+                res["card"].append(x)
+    # 카드 탓 항목은 처음 순서대로 둔다 — 재시도 위임문·출력 파일이 지금과 같은 순서로 싣는다.
+    order = {id(x): i for i, x in enumerate(stable)}
+    res["card"].sort(key=lambda x: order[id(x)])
+    return res
+
+
+def note_base_failing(state, events, split):
+    """기준 가지 탓으로 가른 것을 남긴다 — 화면 한 줄씩, 사건 기록 한 줄, 상태 `baseFailing07`.
+    그런 것이 없으면 `baseFailing07` 을 지운다(이번 07 회차의 판정만 08 에 실린다)."""
+    checks = ([dict(x, kind=BASE_KIND) for x in split["base"]]
+              + [dict(x, kind=FIXED_KIND) for x in split["fixed"]]) if split else []
+    if not checks:
+        state.pop("baseFailing07", None)
+        return
+    for c in checks:
+        print("       기준 가지에서도 실패하는 시험으로 가름 (%s, %s): %s — %s"
+              % (c["kind"], (split["sha"] or "")[:7], c["cmd"], ", ".join(c["tests"])), flush=True)
+    stoploop.append_event(events, {"stage": "07", "gate": "base-failing", "base": split["sha"],
+                                   "fork": split["fork"], "checks": checks})
+    state["baseFailing07"] = {"base": split["sha"], "fork": split["fork"], "checks": checks}
+
+
+def base_carry_extra(num, info):
+    """07 게이트가 기준 가지 탓으로 가른 시험이 있으면 08 위임문에 붙이는 글 — 08 검증자가 판단한다."""
+    if num != "08" or not info:
+        return ""
+    where = "기준 가지 %s" % info.get("base")
+    if info.get("fork"):
+        where += ", 갈라진 지점 %s" % info["fork"]
+    return ("\n[07 게이트: 기준 가지에서도 실패하는 시험] 러너가 07 게이트에서 다시 돌려도 실패한 시험을 "
+            "기준 가지 판에서 다시 돌려 카드 탓이 아니라고 갈랐다 — 카드 탓으로 세지 않고 진행했다 (%s):\n%s\n"
+            % (where, "\n".join("- %s — %s: %s" % (c["cmd"], c["kind"], ", ".join(c["tests"]))
+                                for c in info.get("checks") or [])))
 
 
 def history_rewritten(project, before):
@@ -3540,6 +3698,55 @@ def _guard_block(rule, reason, stage=""):
             pass
 
 
+def is_default_config_dir(config_dir):
+    """넘긴 설정 폴더가 Claude Code 의 기본 폴더(사용자 홈의 `.claude`)인가. 부를 때의 `HOME` 기준.
+
+    같은 폴더라도 `CLAUDE_CONFIG_DIR` 로 지정하면 키체인의 다른 항목을 써서 사람의 대화와 로그인이
+    갈라진다(2026-12-07 그 항목이 만료돼 이 기기의 모든 단계 세션이 시작하지 못했다)."""
+    def norm(p):
+        return os.path.realpath(os.path.expanduser(p))
+    return norm(config_dir) == norm("~/.claude")
+
+
+AUTH_FAIL_PREFIX = "Failed to authenticate"
+AUTH_STOP = "인증 실패 — 사람이 `claude auth login` 해야 함"
+
+
+def auth_failed(log):
+    """세션 출력 꼬리가 인증 실패인가. 문구가 다음 셋 가운데 하나의 **앞머리**일 때만 참이다 —
+    JSON 이 아닌 줄(합쳐 받은 표준 오류), `result` 줄의 결과 글, 합성(모델 이름이 `<` 로 시작) `assistant`
+    줄의 글 조각. 도구 결과나 작업 글이 문구를 인용한 것은 인증 실패가 아니다."""
+    for line in (log or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            if line.startswith(AUTH_FAIL_PREFIX):
+                return True
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "result":
+            res = ev.get("result")
+            if isinstance(res, str) and res.lstrip().startswith(AUTH_FAIL_PREFIX):
+                return True
+        elif ev.get("type") == "assistant":
+            msg = ev.get("message")
+            if not isinstance(msg, dict):
+                continue
+            model = msg.get("model")
+            if not (isinstance(model, str) and model.startswith("<")):
+                continue
+            content = msg.get("content")
+            for part in content if isinstance(content, list) else []:
+                text = part.get("text") if isinstance(part, dict) else None
+                if isinstance(text, str) and text.lstrip().startswith(AUTH_FAIL_PREFIX):
+                    return True
+    return False
+
+
 def call(agent, prompt, cwd, config_dir, num=None, models=None):
     """세션을 띄우고 출력을 흘려 받는다. (상태, 로그, 사유) 를 돌려준다.
 
@@ -3557,6 +3764,9 @@ def call(agent, prompt, cwd, config_dir, num=None, models=None):
     LAST_RESULT.clear()
     env = dict(os.environ, CLAUDE_CONFIG_DIR=os.path.expanduser(config_dir),
                STOP_LOOP_WORKTREE=os.path.abspath(cwd), STOP_LOOP_STAGE=num or "")
+    if is_default_config_dir(config_dir):
+        # 기본 폴더는 변수 없이 띄운다 — 사람의 대화와 같은 로그인(키체인 항목)을 쓰게. 물려받은 값도 지운다.
+        env.pop("CLAUDE_CONFIG_DIR", None)
     # 환경 변수가 `--effort` 보다 앞선다(claude 실행 파일 문자열 "CLAUDE_CODE_EFFORT_LEVEL overrides effort
     # for this session") — 러너가 정한 값이 이기게 세션 환경에서 지운다.
     env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)
@@ -5446,6 +5656,20 @@ def main(argv):
             save_state(statef, state)
             print("\n중단 — 이력이 다시 쓰였다. 사람이 볼 차례다.")
             return "rewritten", log, why, spent
+        if auth_failed(log):
+            # 다시 돌려도 안 풀린다 — 재시도하지 않고 사람이 로그인하게 세운다. 「일시적 실패」로 분류하지 않는다.
+            detail = AUTH_STOP
+            if not is_default_config_dir(a.config_dir):
+                p = os.path.expanduser(a.config_dir)
+                detail += " (설정 폴더 %s — `CLAUDE_CONFIG_DIR=%s` 를 붙여)" % (p, p)
+            print("       ! %s" % detail)
+            state["stages"][num] = {"status": "failed", "reason": "인증 실패"}
+            state["breaker"] = {"kind": "dod-miss", "stage": stage_tag, "detail": detail}
+            fire(state, "BREAK", {}, events)
+            stoploop.append_event(events, {"stage": stage_tag, "breaker": "auth-failed"})
+            save_state(statef, state)
+            print("\n중단 — %s 세션이 인증에 실패했다. 사람이 `claude auth login` 해야 한다." % stage_tag)
+            return "halted", log, why, spent
         return status, log, why, spent
 
     # 규모 S 는 앞 단계 세션 하나가 뒤 단계 일까지 한다. dry-run 은 카드를 읽지 않는다.
@@ -5543,7 +5767,8 @@ def main(argv):
                                + (mockup_extra() if num == "06" else "")
                                + cite_carry_extra(num, cite_carry)
                                + table_carry_extra(num, table_carry)
-                               + scn_carry_extra(num, scn_carry),
+                               + scn_carry_extra(num, scn_carry)
+                               + base_carry_extra(num, state.get("baseFailing07")),
                                models=models)
         if num == "07":
             prompt += human_answer_note(wd)     # 사람이 보드에서 고른 답이 있으면 「구현할 답」이라는 뜻을 위임문이 말한다
@@ -5938,10 +6163,17 @@ def main(argv):
                     probs = tdd_evidence(project, wd, state.get("tddBase"), **hints)
                     t0 = time.monotonic()
                     ok, failed = machine_checks(project, dict(models, _base=state.get("tddBase"), _full=True))
+                    bsplit = None
                     if not ok:
                         flaky, failed = split_flaky(project, dict(models, _base=state.get("tddBase")), failed)
                         note_flaky(state, events, "07", flaky)
+                        if failed:
+                            # 다시 돌려도 실패한 것을 기준 가지 판에서 시험 이름 단위로 가른다 —
+                            # 카드 탓만 「기계 검사 실패」로 센다.
+                            bsplit = split_base_failures(root, project, failed, models)
+                            failed = bsplit["card"]
                         ok = not failed
+                    note_base_failing(state, events, bsplit)
                     gate_secs = int(time.monotonic() - t0)
                     full = None                # 실패한 검사의 전체 출력 파일 — 위임문에 경로를 싣는다
                     if not ok:
@@ -6015,7 +6247,10 @@ def main(argv):
                 committed = commit_stage(project, wd, num, issue_id, attempt, agent,
                                          stage_model, outp,
                                          cost=stage_cost, used=LAST_RESULT.get("model"), effort=stage_effort)
-                if num == "07" and committed and models.get("_checks"):
+                if num == "07" and state.get("baseFailing07"):
+                    # 기준 가지 탓 실패를 넘긴 회차다 — 전체 시험을 「통과」로 싣지 않는다.
+                    state.pop("gateRun", None)
+                elif num == "07" and committed and models.get("_checks"):
                     # 설정에 checks 가 없으면 machine_checks 는 명령 없이 통과한다 —
                     # 안 돌린 시험을 「통과」로 싣지 않는다.
                     head = head_commit(project)

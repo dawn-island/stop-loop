@@ -1,8 +1,8 @@
 # 플러그인 판
 
-- 판: 0.32.0
-- 정본 커밋: f5cd414361744210dd24411ededfd2cda2471755
-- 만든 날짜: 2026-12-07
+- 판: 0.33.0
+- 정본 커밋: 0b151ac794b9c0fbe5fd969e15245ce6f1a18728
+- 만든 날짜: 2026-12-09
 
 ## 담은 것
 
@@ -22,6 +22,7 @@
 - `scripts/endreport.py`
 - `scripts/featuremap_check.py`
 - `scripts/ledger.py`
+- `scripts/machine_state.py`
 - `scripts/report_workflow.py`
 - `scripts/runcost.py`
 - `scripts/runner.py`
@@ -59,5 +60,6 @@
 - `workflows/stop-loop/templates/SC-scenario.template.md`
 - `workflows/stop-loop/templates/verdict.schema.json`
 - `workflows/stop-loop/templates/기능맵.template.md`
+- `workflows/stop-loop/templates/외부.template.md`
 - `.claude-plugin/plugin.json`
 - `RELEASE.md`

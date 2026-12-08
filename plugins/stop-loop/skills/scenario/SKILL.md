@@ -34,6 +34,7 @@ Agent 도구로 `loop-scenario` 를 부른다. 위임문에는 경로만 넣는�
   - hq: `workflows/stop-loop/templates/SC-scenario.template.md`
   - 꾸러미를 푼 프로젝트: `.stop-loop/workflows/stop-loop/templates/SC-scenario.template.md`
   - 플러그인: `${CLAUDE_PLUGIN_ROOT}/workflows/stop-loop/templates/SC-scenario.template.md`
+- 외부 서비스 대장 `docs/plan/외부.md` — 틀은 시나리오 틀과 같은 폴더의 `외부.template.md`. 에이전트가 시나리오와 같은 회차에 쓰거나 고친다
 
 **이 에이전트를 죽이지 않는다.** 회차를 돌 때 같은 에이전트에게 말을 걸어야 맥락이
 이어지고, 다시 읽는 값이 들지 않는다.
@@ -47,6 +48,7 @@ Agent 도구로 `loop-scenario` 를 부른다. 위임문에는 경로만 넣는�
 3. 요소별 주요 기능이 구체적인지 — 규칙·예외·다루는 값이 비어 있으면 그 자리를 짚는다
 4. 요소마다의 카드 초안 목록 — 경로·담는 요소·밝힌 되돌리기 어려운 변경
 5. 승인 전 점검 결과와 걸린 것의 처리 — 시나리오의 「승인 전 점검」 절을 읽어 전한다
+6. 외부 서비스 대장에서 상태가 「상대 답 기다림」인 줄 — 누구에게서 무엇을 받아 와야 하는지
 
 ## 4. 회차를 돈다
 
