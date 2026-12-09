@@ -1459,6 +1459,11 @@ def render_html(cards, project, every=0, scenarios=(), turns=(), plan_dir=None, 
                        "refresh": 새로고침(every)}
 
 
+# 좁은 화면(휴대폰 세로·가로, 좁은 창) — 이 폭에서는 사이드바가 본문 위 얇은 머리 줄 + 화면 아래 고정 다섯 칸 탭 + 접힌 「더 보기」가 된다.
+# THEME 의 미디어 규칙과 `_더보기_스크립트` 가 이 한 글을 함께 쓴다. 900px 은 넓은 배치(사이드바 232px + 본문 640px)가 한 줄에 서지 못하는 폭이다.
+좁은_화면 = "(max-width:900px), (max-height:480px) and (pointer:coarse)"      # 높이 조건은 손가락으로 누르는 기기만 — 키가 낮은 데스크톱 창은 넓은 배치 그대로
+
+
 # ── 색·글꼴·모서리와 공통 틀 규칙 (ISSUE-ui-1-shell-home-2026-11-22) ──
 # 색 글자(16진수 색·rgba 함수)는 이 덩이 안에만 적는다 — 시험(test_board_shell S-01)이 이 파일에서 센다. 화면 틀 셋의 `<style>` 머리에 그대로 들어가므로 `%` 글자를 쓰지 않는다.
 THEME = """:root {
@@ -1606,26 +1611,87 @@ details.again > summary { font-size:12px; color:var(--dim); cursor:pointer; }
   .page { padding:16px 14px 40px; }
   .tiles { grid-template-columns:repeat(2, minmax(0, 1fr)); }
   .pill { display:grid; grid-template-columns:auto minmax(0, 1fr); } .pill .tm { grid-column:1 / -1; }
-}"""
+}
+details.smore { display:flex; flex-direction:column; flex-grow:1; }
+details.smore > summary { display:none; }
+.smb { display:flex; flex-direction:column; gap:22px; flex-grow:1; }"""
+
+
+# 좁은 화면 규칙 — 화면 틀 셋의 `<style>` 맨 끝에 붙는다(틀 CSS 보다 뒤라 같은 무게의 규칙을 덮는다). 색 글자를 쓰지 않는다(색은 THEME 토큰). `%` 를 쓰지 않는다.
+좁은_CSS = """@media @@NARROW@@ {
+  .shell { display:block; min-height:0; }
+  nav.side { position:relative; max-width:none; flex-direction:row; flex-wrap:wrap; align-items:center; gap:8px; min-height:56px;
+    padding:6px max(12px, env(safe-area-inset-right)) 6px max(12px, env(safe-area-inset-left)); border-right:0; border-bottom:1px solid var(--line); }
+  nav.side .brand { flex:1 1 0; min-width:0; padding:0; }
+  nav.side .brand > div { min-width:0; }
+  nav.side .brand small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  nav.side button#pk { min-height:44px; margin-right:92px; padding:0 12px; font-size:14px; }
+  nav.side button#pk kbd { display:none; }
+  details.smore { flex:1 1 100vw; }
+  details.smore > summary { display:flex; align-items:center; position:absolute; top:6px; right:max(12px, env(safe-area-inset-right)); min-height:44px;
+    padding:0 14px; border:1px solid var(--line); border-radius:8px; background:var(--panel); color:var(--fg); font-size:14px; cursor:pointer; list-style:none; }
+  details.smore > summary::-webkit-details-marker { display:none; }
+  details.smore[open] > summary { background:var(--soft); font-weight:600; }
+  details.smore[open] > .smb { padding:10px 0 12px; }
+  nav.side .smb a, nav.side .smb .nolink { min-height:44px; }
+  nav.side .sub a { min-height:44px; }
+  nav.side > .grp { position:fixed; left:0; right:0; bottom:0; z-index:50; display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:2px;
+    padding:4px max(4px, env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left));
+    background:var(--panel); border-top:1px solid var(--line); }
+  nav.side > .grp a { position:relative; flex-direction:column; justify-content:center; gap:0; min-height:48px; padding:4px 2px; font-size:12px;
+    line-height:1.25; text-align:center; word-break:keep-all; overflow-wrap:anywhere; }
+  nav.side > .grp .n { margin:2px 0 0; min-width:20px; height:20px; padding:0 6px; border-radius:var(--r-pill);
+    background:var(--orange); color:var(--panel); font-size:11px; line-height:20px; font-weight:700; text-align:center; }
+  nav.side > .grp .n:not(.hot) { display:none; }
+  html { scroll-padding-bottom:calc(84px + env(safe-area-inset-bottom)); }
+  .page { padding:16px max(14px, env(safe-area-inset-right)) calc(88px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
+  html body input:not([type=radio]):not([type=checkbox]):not([type=hidden]), html body select, html body textarea, html body #pq { font-size:16px !important; }
+  body { font-size:15px; }
+  .dmeta, .tm, .ctx, .sub2, .meta, .hint, .pg2 .lab, .pn2 .pw, .r2 .w, .r2 .t small, .why2, .meta2, .legend2, .sl .tag { font-size:13px; }
+  .dwhy, .ask-q, .opt, .sl, .r2, .wk, .note2 { font-size:15px; }
+  .page details.ask > summary, .ask-b button, .page a.pri, .tact, .chip2, .vt a, .tabs a, .sr-chip, .cd .btn, .flt select, .flt input[type="search"],
+  .page .opt, .page input:not([type=radio]):not([type=checkbox]):not([type=hidden]), .page select, .page button, .page label,
+  html body .page .tl-pg a, html body .page .sg-pg a, html body .page .tl-aside a, html body .page select { min-height:44px; }
+  .page label:not(.opt) { display:inline-flex; align-items:center; gap:6px; }
+  .page details.ask > summary, .ask-b button, .page a.pri { font-size:15px; padding:0 16px; }
+  .ask-b { gap:12px; }
+  .cd .btn { display:inline-flex; align-items:center; }
+  .ask-b button[type="button"] { margin-left:auto; }
+  .opt { align-items:center; padding:8px 12px; } .opt input { margin-top:0; width:20px; height:20px; }
+  .page details > summary, .tb summary {
+    min-height:44px; padding-top:12px; padding-bottom:12px; box-sizing:border-box; font-size:14px; }
+  .sl > a, .treq > a, .ctx a, .pn2 a.pl, .cv a, .ph a, .r2 a, .tb > a, .cd .crumb a, .fnd a, .bh a { display:inline-flex; align-items:center; min-height:44px; }
+  .machines .progress { overflow-x:auto; }
+  .top h1 { font-size:20px; } .sub2 { margin-bottom:12px; } .ph { padding:10px 16px; } .dl { padding:12px 16px; } .tq { margin-bottom:6px; }
+}
+@media (max-height:480px) and (pointer:coarse) {
+  nav.side > .grp a { flex-direction:row; gap:6px; min-height:44px; }
+  nav.side > .grp .n { margin:0; }
+}""".replace("@@NARROW@@", 좁은_화면)
 
 
 def 새로고침(초):
     """`초` 마다 화면을 다시 불러오는 `<script>` 조각(0 이면 빈 글) — 첫 화면과 프로젝트 보드가 쓴다. 그때마다 폼 칸이 처음 값과 다르거나(고른 것·쓴 글),
-    폼 안에 초점이 있거나, 확인 칸·「다시 보내기」·사람이 펼치는 접힌 구역(`details.stay`)을 펼쳤거나, 보내는 중이면 건너뛴다 — 다시 그려 입력을 지우지 않는다. 처음 값으로 돌리면 다시 부른다."""
+    폼 안에 초점이 있거나, 확인 칸·「다시 보내기」·사람이 펼치는 접힌 구역(`details.stay`)을 펼쳤거나, 보내는 중이면 건너뛴다 — 다시 그려 입력을 지우지 않는다. 처음 값으로 돌리면 다시 부른다.
+    휴대폰에서 화면을 밀거나 만진 지 4초가 안 됐거나 좁은 화면에서 「더 보기」를 펼쳐 두었어도 건너뛴다 — 미는 도중 다시 그려 자리가 튀지 않게."""
     if not 초:
         return ""
     return ('\n<script>(function () { function 바뀜(e) {'
             ' if (e.type === "checkbox" || e.type === "radio") return e.checked !== e.defaultChecked;'
             ' if (e.tagName === "SELECT") return [].some.call(e.options, function (o) { return o.selected !== o.defaultSelected; });'
             ' return e.type !== "hidden" && e.value !== e.defaultValue; }'
-            ' setInterval(function () { var a = document.activeElement;'
+            ' var 민때 = 0; function 움직임() { 민때 = Date.now(); }'
+            ' ["scroll", "touchstart", "touchmove"].forEach(function (k) { addEventListener(k, 움직임, {passive: true}); });'
+            ' setInterval(function () { var a = document.activeElement, 더 = document.getElementById("smore");'
+            ' if (Date.now() - 민때 < 4000 || (더 && 더.open && matchMedia("%s").matches)) return;'
             ' if ((a && a.form) || document.querySelector("form details[open], details.again[open], details.stay[open], form.sending")'
-            ' || [].some.call(document.querySelectorAll("form input, form textarea, form select"), 바뀜)) return; location.reload(); }, %d); })();</script>' % (초 * 1000))
+            ' || [].some.call(document.querySelectorAll("form input, form textarea, form select"), 바뀜)) return; location.reload(); }, %d); })();</script>' % (좁은_화면, 초 * 1000))
 
 
 FILE_TEMPLATE = """<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-title" content="작업 보드">
 <title>%(name)s</title>
 <style>
 @@THEME@@
@@ -1712,7 +1778,8 @@ main.cd { max-width:1200px; overflow-wrap:anywhere; }
 
 HOME_TEMPLATE = """<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">%(refresh)s
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-title" content="작업 보드">%(refresh)s
 <title>%(title)s — 작업 보드</title>
 <style>
 @@THEME@@
@@ -1787,7 +1854,8 @@ details.stay[open] > summary { margin-bottom:6px; }
 
 TEMPLATE = """<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">%(refresh)s
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-title" content="작업 보드">%(refresh)s
 <title>작업 보드 — %(project)s</title>
 <style>
 @@THEME@@
@@ -2037,11 +2105,11 @@ PALETTE = """<div id="palette" hidden><div id="pbox"><div id="prow"><input id="p
 })();
 </script>
 """
-FILE_TEMPLATE = FILE_TEMPLATE.replace("</body>", PALETTE.replace("%", "%%") + "</body>").replace("@@THEME@@", THEME)
+FILE_TEMPLATE = FILE_TEMPLATE.replace("</body>", PALETTE.replace("%", "%%") + "</body>").replace("@@THEME@@", THEME).replace("</style></head>", 좁은_CSS + "\n</style></head>", 1)
 # 카드 상세 틀 — 같은 틀에서 윗부분(`<a>`·`<h1>`)만 `%(head)s` 로 바꿨다. 상세 전용 CSS 는 위 FILE_TEMPLATE 의 `<style>` 에 있다.
 CARD_TEMPLATE = FILE_TEMPLATE.replace('<main>\n<a href="board.html">← 보드</a>\n<h1>%(name)s</h1>', '<main class="cd">\n%(head)s')
-HOME_TEMPLATE = HOME_TEMPLATE.replace("</body>", PALETTE.replace("%", "%%") + "</body>").replace("@@THEME@@", THEME)
-TEMPLATE = TEMPLATE.replace("</body>", PALETTE.replace("%", "%%") + "</body>").replace("@@THEME@@", THEME)
+HOME_TEMPLATE = HOME_TEMPLATE.replace("</body>", PALETTE.replace("%", "%%") + "</body>").replace("@@THEME@@", THEME).replace("</style></head>", 좁은_CSS + "\n</style></head>", 1)
+TEMPLATE = TEMPLATE.replace("</body>", PALETTE.replace("%", "%%") + "</body>").replace("@@THEME@@", THEME).replace("</style></head>", 좁은_CSS + "\n</style></head>", 1)
 
 
 _표_구분줄 =re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
@@ -4295,7 +4363,7 @@ def plugin_version_read():
     return v if isinstance(v, str) and v else None
 
 
-_사이드바_머리 = ('<nav class="side" aria-label="보드 메뉴"><div class="brand"><span class="logo">SL</span><div><b>작업 보드</b>'
+_사이드바_머리 = ('<div class="brand"><span class="logo">SL</span><div><b>작업 보드</b>'
               '<small>이 기기 · %s</small></div></div>'
               '<button type="button" id="pk"><span>검색·이동</span><kbd>⌘K</kbd></button>')
 
@@ -4402,12 +4470,26 @@ def render_shell(items, rows, turns, path):
         원격 += [("%s · %s" % (i["name"], x), _원격_경고줄(x)) for i, r in zip(items, rows) for x in r.get("원격", [])
                if not x.startswith("원격 읽음") or any(y.startswith("원격 저장소를 아직 못 읽음") for y in r.get("원격", []))]
         상자 = ["러너 %s / 상한 %d" % (러너, max_parallel_read())] + 원격 + dispatch_lines(items, rows) + ["stop-loop %s" % (plugin_version_read() or "—")]
-        return ((_사이드바_머리 % esc(이기계 or "—")) + '<div class="grp">%s</div>' % "".join(링크)
-                + '<div class="grp"><span class="gh">프로젝트</span>%s<span class="gh">숫자는 진행 중 · 막힘</span></div>' % ("".join(프로젝트) or '<span class="nolink">보는 프로젝트 없음</span>')
-                + '<div class="grp"><span class="gh">분석</span>%s</div>' % "".join(분석)
-                + '<div class="sbox">%s</div></nav>' % "".join('<span class="warn">%s</span>' % esc(x[0]) if isinstance(x, tuple) and x[1] else "<span>%s</span>" % esc(x[0] if isinstance(x, tuple) else x) for x in 상자))
+        return _사이드바_묶기(_사이드바_머리 % esc(이기계 or "—"), 링크,
+                          '<div class="grp"><span class="gh">프로젝트</span>%s<span class="gh">숫자는 진행 중 · 막힘</span></div>' % ("".join(프로젝트) or '<span class="nolink">보는 프로젝트 없음</span>')
+                          + '<div class="grp"><span class="gh">분석</span>%s</div>' % "".join(분석)
+                          + '<div class="sbox">%s</div>' % "".join('<span class="warn">%s</span>' % esc(x[0]) if isinstance(x, tuple) and x[1] else "<span>%s</span>" % esc(x[0] if isinstance(x, tuple) else x) for x in 상자))
     except Exception:
         return 최소_사이드바(path)
+
+
+def _사이드바_묶기(머리, 다섯, 나머지):
+    """사이드바 한 벌 — 머리(브랜드·검색), 다섯 화면 고리 한 묶음(`nav` 바로 아래의 유일한 `.grp`), 그리고 나머지(프로젝트·분석·상태)를 담은 `details.smore`.
+    넓은 화면에서는 「더 보기」 머리가 숨고 늘 펼쳐져 있어 예전 배치 그대로다. 좁은 화면에서만 `_더보기_스크립트` 가 접는다."""
+    return ('<nav class="side" aria-label="보드 메뉴">%s<div class="grp">%s</div>'
+            '<details class="smore" id="smore" open><summary>더 보기</summary><div class="smb">%s</div></details></nav>'
+            % (머리, "".join(다섯), 나머지))
+
+
+def _더보기_스크립트():
+    """좁은 화면이면 「더 보기」를 접고, 폭이 바뀌면(휴대폰을 돌림) 다시 맞춘다. 스크립트가 꺼져 있으면 펼친 채 남는다 — 내용은 그대로 보인다."""
+    return ('<script>(function () { var m = matchMedia("%s"), d = document.getElementById("smore"); if (!d) return;'
+            ' function f() { d.open = !m.matches; } f(); if (m.addEventListener) m.addEventListener("change", f); })();</script>' % 좁은_화면)
 
 
 def _다섯_고리(path, 정할수=None, 지도프로젝트=None):
@@ -4427,16 +4509,15 @@ def _다섯_고리(path, 정할수=None, 지도프로젝트=None):
 def 최소_사이드바(path):
     def 묶음(고리들):
         return "".join(_사이드바_고리(href, 화면이름[k], path == cur) for href, k, cur in 고리들)
-    return ('<nav class="side" aria-label="보드 메뉴"><div class="grp">%s</div><div class="grp"><span class="gh">분석</span>%s</div>'
-            '<div class="sbox"><span>사이드바 못 그림</span></div></nav>'
-            % ("".join(_다섯_고리(path)), 묶음((("/timeline", "timeline", "/timeline"), ("/signals", "usage", "/signals")))))
+    return _사이드바_묶기("", _다섯_고리(path), '<div class="grp"><span class="gh">분석</span>%s</div><div class="sbox"><span>사이드바 못 그림</span></div>'
+                      % 묶음((("/timeline", "timeline", "/timeline"), ("/signals", "usage", "/signals"))))
 
 
 def with_shell(page, nav):
     """첫 `<body>` 를 사이드바와 본문 상자로, 마지막 `</body>` 를 닫는 글로 바꾼다. `<body>` 가 없으면 그대로."""
     if "<body>" not in page:
         return page
-    page = _화면들_채우기(page).replace("<body>", '<body class="with-side"><div class="shell">' + nav + '<div class="page">', 1)
+    page = _화면들_채우기(page).replace("<body>", '<body class="with-side"><div class="shell">' + nav + _더보기_스크립트() + '<div class="page">', 1)
     i = page.rindex("</body>")
     return page[:i] + "</div></div>" + page[i:]
 
@@ -4618,9 +4699,9 @@ def _요청_줄(t, now=None):
 
 def _확인_단추(단추, 물음, 보내기="보내기"):
     """폼의 보내기 자리 — 「단추」를 누르면 그 자리에 물음과 「보내기」·「취소」가 펼쳐진다. 서버가 요구하는 `confirm=1` 은 「보내기」 단추에만 실린다 —
-    다른 길(글 칸의 Enter, 스크립트 꺼짐)로 나간 폼은 서버가 받지 않는다. 펼치면 초점이 「보내기」로, 「취소」 뒤에는 「단추」로 간다. 값은 이스케이프된다."""
+    다른 길(글 칸의 Enter, 스크립트 꺼짐)로 나간 폼은 서버가 받지 않는다. 펼치면 초점이 「보내기」로, 「취소」 뒤에는 「단추」로 간다 — 화면은 「보내기」가 보일 만큼만 민다(가운데로 튀지 않게, 아래 고정 탭에 가리지 않게). 값은 이스케이프된다."""
     esc = html.escape
-    return ('<details class="ask" ontoggle="if (this.open) this.querySelector(\'button[name=confirm]\').focus()"><summary>%s</summary>'
+    return ('<details class="ask" ontoggle="if (this.open) { var s = this.querySelector(\'button[name=confirm]\'); s.focus({preventScroll: true}); s.scrollIntoView({block: \'nearest\'}); }"><summary>%s</summary>'
             '<div class="ask-b"><p class="ask-q">%s</p><button type="submit" name="confirm" value="1">%s</button> '
             '<button type="button" onclick="var d = this.closest(\'details\'); d.open = false; d.querySelector(\'summary\').focus()">취소</button></div></details>'
             % (esc(단추), esc(물음), esc(보내기)))
