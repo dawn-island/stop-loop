@@ -33,6 +33,7 @@ import unicodedata
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "workflows", "stop-loop", "engine"))
 import stoploop  # noqa: E402  — 전이·상한 판정은 엔진이 한다
+import events as device_events  # noqa: E402  — 기기 공통 이벤트. 이 파일 안에서 `events` 는 실행 폴더 이벤트 파일 경로다
 
 CLAUDE = os.path.expanduser("~/.local/bin/claude")
 HQ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -2213,6 +2214,7 @@ def fire(state, event, guards, events_path, turn=None):
             _log_add(state, "stops", {"stage": b.get("stage"), "at": now,
                                       "kind": b.get("kind") or event,
                                       "reason": extra["멈춘이유"]})
+            announce("runner.stopped", stage=b.get("stage"), stop_kind=extra["멈춘종류"], reason=extra["멈춘이유"])
         if nxt in ("review", "closed"):
             extra["단계"] = ""
             extra["멈춘이유"] = ""
@@ -6058,6 +6060,8 @@ def stage_handoff(project, wd, issue, issue_id, state, models, events, outp, con
     lines = handoff(project, issue_id, outp, models.get("_handoff", "pr"))
     for line in lines:
         print("       %s" % line)
+        if line.startswith(PR_DRAFT_PREFIX):
+            announce("runner.pr_opened", url=line.rsplit(" — ", 1)[-1])
         with open(outp, "a", encoding="utf-8") as f:
             f.write("\n- %s" % line)
 
@@ -6120,16 +6124,31 @@ def device_name():
     return this_machine() or os.environ.get("STOP_LOOP_DEVICE", "").strip() or socket.gethostname()
 
 
+DEVICE_EVENTS = False   # 기기 공통 이벤트를 남길지 — 명령으로 띄울 때만 켠다(시험이 진짜 ~/.stop-loop 에 쓰지 않게)
+_announcing = None      # 기기 공통 이벤트를 내는 실행의 state — `_main()` 이 정한다. 시늉 실행(--dry-run)이면 None
+PR_EVENT_KINDS = {"PR 을 준비됨으로 바꿨다": "runner.pr_ready", "자동 병합했다": "runner.merged"}   # `ready_and_merge` 가 돌려주는 줄 → 종류
+
+
+def announce(kind, **fields):
+    """굵은 사건 하나를 기기 공통 이벤트 파일에 남긴다(`bin/events.py`) — 결과를 기다리는 세션이 따라 읽는다."""
+    if DEVICE_EVENTS and _announcing is not None:
+        device_events.emit(kind, device=device_name(), project=_announcing["models"]["_repo"],
+                           card=_announcing["issue"], **fields)
+
+
 def main(argv):
     """러너 한 번. 이 러너가 쥔 넘김 표지는 정상·예외 종료 모두 여기서 지운다(자기 표지만)."""
-    global _held_mark
-    _held_mark = None
+    global _held_mark, _announcing
+    _held_mark = _announcing = None
+    code = None
     try:
-        return _main(argv)
+        code = _main(argv)
+        return code
     finally:
         if _held_mark:
             drop_mark(HANDED_DIR, _held_mark[0], _held_mark[1], pid=os.getpid())
             _held_mark = None
+        announce("runner.exit", code=code)
 
 
 def _main(argv):
@@ -6186,6 +6205,10 @@ def _main(argv):
     statef = os.path.join(wd, "state.json")
     global _save_ctx
     _save_ctx = (statef, state)       # 앞 main() 의 값을 물려받지 않는다
+    if not a.dry_run:
+        global _announcing
+        _announcing = state
+        announce("runner.start", resumed=bool(a.resume))
     if picked or discarded:
         stoploop.append_event(events, {"resume_dir": picked, "discarded": discarded})
     # 앞 실행이 10 수정 도중 끊기면(Ctrl-C·재시작) 병합이 진행 중인 채 남는다.
@@ -7240,6 +7263,8 @@ def _main(argv):
     lines, stop = ready_and_merge(project, issue_id, pushed, pr_opened, state, models)
     for line in lines:
         print("       %s" % line)
+        if line in PR_EVENT_KINDS:
+            announce(PR_EVENT_KINDS[line])
     if not any("자동 병합했다" in l for l in lines) and backlog_get("차례"):
         backlog_set(차례="")      # 자동 병합이 안 됐다 — 이제 사람이 움직일 차례다
     close_worktree(root, project)
@@ -7263,4 +7288,5 @@ if __name__ == "__main__":
     SIGNALS_DIR = os.path.expanduser("~/.stop-loop/signals")
     LIVE_DIR = os.path.expanduser("~/.stop-loop/live")
     HANDED_DIR = os.path.expanduser("~/.stop-loop/handed")
+    DEVICE_EVENTS = True
     sys.exit(main(sys.argv[1:]))

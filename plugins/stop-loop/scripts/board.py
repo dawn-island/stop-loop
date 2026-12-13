@@ -12,14 +12,15 @@
 첫 화면(`/`)이 보는 목록(`~/.stop-loop/projects.json` 의 `"projects"` 와 `"보기"`)의 모든
 프로젝트를 한 줄씩 보이고, 줄을 누르면 `/p/<이름>/board.html` 에 그 프로젝트 칸반이 열린다.
 
-파일이 진실이다. 보드가 파일을 쓰는 길은 여덟뿐이다 — 「카드로 만들기」(개선 거리 화면, 새 아이디어 카드
+파일이 진실이다. 보드가 파일을 쓰는 길은 아홉뿐이다 — 「카드로 만들기」(개선 거리 화면, 새 아이디어 카드
 파일 하나를 쓰고 원격 기준 가지에 올린다), 「대기로 올리기」(시나리오에 안 묶인 아이디어 카드의 `상태:` 줄만
 대기로 — 승인된 시나리오(확정·구현 중)에 묶인 아이디어 카드도 — 그 자리에서 한 번 더 물은 뒤 그 파일 하나만 올린다), 「이 카드에 잇기」(개선 거리 화면, 이미 있는 카드 「## 배경」 끝에 출처 줄만
 더하고 그 파일 하나만 올린다), 「답 보내고 이어받기」·「이어받기」·「보류로 두기」(내 할 일의 멈춘 카드)와
 「고칠 점 보내고 이어받기」(PR 검토 화면의 검토 카드 — 돌던 기기가 07 부터 이어받는다) — 원격 끝에
 `docs/backlog/_요청/<카드>.json` 요청 파일 하나만 올려, 그 카드를 돌던 기기의 상주 배차가 받는다. 그리고 「병합」(PR 검토 화면, 한 번 더 물은 뒤 프로젝트 설정 계정으로 `gh pr merge` 한 번)과 「완료 선언」(원격 끝에 시나리오 파일과 색인의 상태만 완료로 바꾼 커밋 하나),
 회고 화면의 「넘김」·「지켜봄」(한 번 더 물은 뒤 hq 원격 끝의 회고 검토 기록 `docs/retro/reviewed.jsonl` 에 줄만 덧붙인 그 파일 하나를 올린다 — 판정한 묶음은 보관함으로 간다),
-직접 할 일 카드의 「끝냄」·「미루기」·「할 일 취소」(내 할 일과 할 일 카드 화면, 한 번 더 물은 뒤 `docs/todo/<카드>` 의 상태·기한·결과 절만 고쳐 그 파일 하나를 올린다).
+직접 할 일 카드의 「끝냄」·「미루기」·「할 일 취소」(내 할 일과 할 일 카드 화면, 한 번 더 물은 뒤 `docs/todo/<카드>` 의 상태·기한·결과 절만 고쳐 그 파일 하나를 올린다),
+그리고 카드 상세의 「우선순위」 바꾸기(아이디어·대기·보류 카드, 한 번 더 물은 뒤 머리말 `우선:` 줄만 바꿔 그 파일 하나만 올린다).
 모두 127.0.0.1 에서 이 기계의 보드 화면이 보낸 요청만 받는다 — 테일넷 자리로 온 요청은
 받을 기기 목록 안의 같은 사용자 기기가 이 보드의 Tailscale 주소로 연 화면에서 보낸 것만 받는다.
 상태를 바꾸려면 그 파일의 `상태:` 줄을 고친다(승격은 사람만 한다, `workflows/01-loop-design.md`).
@@ -1235,6 +1236,22 @@ def 승격_폼(project, c, scenarios=None, cards=None):
     물음 = "「%s」 카드를 %s 프로젝트의 대기로 올린다.%s 올리겠습니까?" % (c["title"], project, 경고)
     return ('%s<input type="hidden" name="card" value="%s">%s</form>'
             % (_확인_폼("/p/%s/promote" % urllib.parse.quote(project, safe="")), html.escape(c["file"], quote=True), _확인_단추("대기로 올리기", 물음, "올리기")))
+
+
+우선_값 = ("긴급", "높음", "보통", "낮음")       # 카드 상세에서 고르는 우선순위 — 머리말에는 보통을 빈 값으로 적는다
+우선_상태 = ("아이디어", "대기", "보류")       # 우선순위를 고를 수 있는 카드 상태 — 진행은 러너가 머리말을 쓰고, 검토·완료는 집지 않는다
+
+
+def 우선_폼(project, c, 지금):
+    """카드 상세의 「우선순위」 폼(그 자리에서 한 번 더 묻는다). `지금` = 머리말 `우선:` 값. 고를 수 없는 상태거나 이 기기에 파일이 없는 카드면 빈 글."""
+    if c["상태"] not in 우선_상태 or c.get("원격만"):
+        return ""
+    지금 = 지금.strip() if 지금.strip() in 우선_값 else "보통"
+    고르개 = "".join('<option value="%s"%s>%s</option>' % (v, " selected" if v == 지금 else "", v) for v in 우선_값)
+    물음 = "「%s」 카드의 우선순위를 %s 프로젝트에서 바꿉니다. 바꾸겠습니까?" % (c["title"], project)
+    return ('%s<input type="hidden" name="card" value="%s"><label>우선순위 <select name="우선">%s</select></label> %s</form>'
+            % (_확인_폼("/p/%s/priority" % urllib.parse.quote(project, safe="")), html.escape(c["file"], quote=True),
+               고르개, _확인_단추("바꾸기", 물음, "바꾸기")))
 
 
 앞면_최대 = 120      # 카드 앞면 아래 줄에 싣는 글자 수 — 넘으면 「실패한 검사 — 자세히」
@@ -8095,7 +8112,8 @@ def render_card_detail(item, card, cards, scenarios, history, 머리말=None, �
     중앙값 = 중앙값 or {"단계": {}, "비용": None, "표본": 0, "오류": ""}
     h = history
     할 = (_요청_칸({**차례, "프로젝트": item["name"]}) if 차례["종류"] == "멈춤" else _요청_줄(차례)) if 차례 else ""
-    위 = [_머리_html(card, h, fm, 웹, scenarios, cards, _주소(item["name"]), item["name"]), 승격_폼(item["name"], card, scenarios, cards) + _검토_고리(item["name"], card),
+    위 = [_머리_html(card, h, fm, 웹, scenarios, cards, _주소(item["name"]), item["name"]), 승격_폼(item["name"], card, scenarios, cards)
+         + (우선_폼(item["name"], card, str(fm.get("우선") or "")) if os.path.isfile(path) else "") + _검토_고리(item["name"], card),
          '<section class="panel"><div class="ph"><h2>지금 할 일</h2></div><div style="padding:12px 18px">%s</div></section>' % 할 if 할 else "",
          _요약_html(card, cards, h, 중앙값), _흐름_html(h, 중앙값),
          '<div class="cols">%s%s</div>' % (_판정_html(card, 검토), _사람_html(card, 검토))]
@@ -11426,11 +11444,11 @@ def 배경에_더하기(글, 줄들):
 
 def 카드_초안(제목, 항목들, 오늘, 회고제안=""):
     """카드 틀(`docs/backlog/_템플릿.md`)을 따르는 아이디어 카드 글. 크기·사람이 하면은 비운다. 원문은 두 칸 들여 「## 배경」 안에.
-    `회고제안`(`<회고 카드> R-n`)이 있으면 머리말 `기능:` 뒤에 `회고제안:` 한 줄을 더한다 — 회고 화면이 그 제안을 채택으로 센다."""
+    `회고제안`(`<회고 카드> R-n`)이 있으면 머리말 `우선:` 뒤에 `회고제안:` 한 줄을 더한다 — 회고 화면이 그 제안을 채택으로 센다."""
     배경 = []
     for x in 항목들:
         배경 += 배경_줄들(x)
-    return ("---\n상태: 아이디어\n크기:\n갱신: %s\n시나리오:\n갈래:\n요소:\n완료기준:\n선행:\n되돌리기:\n기능:\n%s---\n# %s\n\n"
+    return ("---\n상태: 아이디어\n크기:\n갱신: %s\n시나리오:\n갈래:\n요소:\n완료기준:\n선행:\n되돌리기:\n기능:\n우선:\n%s---\n# %s\n\n"
             "## 배경\n\n%s\n\n## 사람이 하면\n\n## 원하는 것 — 최소한\n\n## 시작점 — 실재를 확인한 경로\n\n"
             "## 범위 밖\n\n## 완료 조건\n") % (오늘, "회고제안: %s\n" % 회고제안 if 회고제안 else "", " ".join(제목.split()), "\n".join(배경))
 
@@ -11531,6 +11549,24 @@ def 승격_글(text):
             줄들[i] = "상태: 대기" + l[len(l.rstrip("\r\n")):]
             return "".join(줄들)
     return None
+
+
+def 우선_글(text, 값):
+    """카드 글 머리말의 `우선:` 한 줄만 `값` 으로 바꾼 글(보통이면 빈 값). 줄이 없으면 닫는 `---` 앞에 더한다. 머리말이 깨졌으면 None.
+    나머지 바이트와 줄 끝은 그대로다."""
+    줄들 = text.splitlines(keepends=True)
+    if not 줄들 or 줄들[0].strip() != "---":
+        return None
+    닫음 = next((i for i, l in enumerate(줄들[1:], 1) if l.strip() == "---"), None)
+    if 닫음 is None:
+        return None
+    새줄 = "우선:" if 값 == "보통" else "우선: %s" % 값
+    i = next((i for i, l in enumerate(줄들[1:닫음], 1) if ":" in l and l.partition(":")[0].strip() == "우선"), None)
+    if i is None:
+        줄들.insert(닫음, 새줄 + (줄들[0][len(줄들[0].rstrip("\r\n")):] or "\n"))
+    else:
+        줄들[i] = 새줄 + 줄들[i][len(줄들[i].rstrip("\r\n")):]
+    return "".join(줄들)
 
 
 def 할일_글(text, 조치, 값, 오늘):
@@ -11843,14 +11879,14 @@ def 검토요약_갱신(items):
             pass
 
 
-def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, 요청=None, 선언=None, 덧붙이기=None, 할일=None):
+def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, 요청=None, 선언=None, 덧붙이기=None, 할일=None, 우선=None):
     """새 카드 파일 하나만 원격 기준 가지 끝 위에 커밋해 올린다. {"결과": 올림 | 올리지 못함 | 원격 없음, "까닭", "커밋"}.
     `승격=True` 면 새 파일이 아니라 원격 끝의 그 카드(아이디어일 때만)에서 `상태:` 줄만 대기로 바꿔 올린다. `잇기` 가 줄 목록이면 원격 끝의 그 카드 「## 배경」 끝에 그 줄들을 더해 올린다
     (카드가 없으면 「원격에 없음」, 배경 절이 없으면 「올리지 못함」). `선언` 이 `SC-nn` 이면 카드가 아니라 원격 끝의 그 시나리오 파일과 `docs/plan/README.md` 색인의 상태를 「완료」로 바꾼
 두 파일만 한 커밋으로 올린다(원격 끝 상태가 확정·구현 중이 아니면 「선언 못 함」). `승격` 은 카드가 시나리오에 묶였으면 원격 끝 시나리오가 확정·구현 중일 때만(아니면 「시나리오 승인 전」). `요청` 이 `(종류, 글)` 이면 카드가 아니라 요청 파일
     `docs/backlog/_요청/<카드>.json` 하나를 그 글로 새로 쓰거나 덮어쓴다(원격 끝의 다른 파일은 그대로). 결과에 「이미 아이디어 아님」(까닭=원격 끝의 상태)·
     「원격에 없음」 이 더 있다. `덧붙이기` 가 줄 목록이면 카드가 아니라 원격 끝의 회고 검토 기록 `docs/retro/reviewed.jsonl`(없으면 빈 글) 끝에 그 줄들을 더한
-    그 파일 하나만 올린다(`파일이름` 은 쓰지 않는다). `할일` 이 `(조치, 값, 오늘)` 이면 카드가 아니라 원격 끝의 할 일 카드 `docs/todo/<파일이름>` 에 `할일_글` 을 적용해 올린다(원격 끝에서 이미 조치할 수 없는 카드면 「이미 처리됨」, 까닭=원격 끝의 상태). 예외를 내지 않고, 이 기계의 카드 파일은 건드리지 않는다. 밀리면 다시 받아 최대 3번(원격 이력은 다시 쓰지 않는다)."""
+    그 파일 하나만 올린다(`파일이름` 은 쓰지 않는다). `우선` 이 값(긴급·높음·보통·낮음)이면 원격 끝의 그 카드에서 `우선:` 줄만 `우선_글` 로 바꿔 올린다(원격 끝 상태가 아이디어·대기·보류가 아니면 「이미 고를 수 없음」, 까닭=그 상태). `할일` 이 `(조치, 값, 오늘)` 이면 카드가 아니라 원격 끝의 할 일 카드 `docs/todo/<파일이름>` 에 `할일_글` 을 적용해 올린다(원격 끝에서 이미 조치할 수 없는 카드면 「이미 처리됨」, 까닭=원격 끝의 상태). 예외를 내지 않고, 이 기계의 카드 파일은 건드리지 않는다. 밀리면 다시 받아 최대 3번(원격 이력은 다시 쓰지 않는다)."""
     def 끝(결과, 까닭="", 커밋=""):
         return {"결과": 결과, "까닭": 까닭, "커밋": 커밋}
     try:
@@ -11875,7 +11911,8 @@ def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, �
               "회고 검토: 검토 기록 %d줄 — 보드의 회고 판정" % len(덧붙이기) if 덧붙이기 is not None else
               "할 일: %s %s — 보드의 할 일 조치" % (카드, 할일[0]) if 할일 is not None else
               "작업목록: %s 요청 — 보드의 " + 요청[0] if 요청 is not None else "작업목록: %s 출처 이음 — 보드의 이 카드에 잇기" if 잇기 is not None else
-              "작업목록: %s 대기로 올림 — 보드의 대기로 올리기" if 승격 else "작업목록: %s 새 카드 — 보드의 카드로 만들기")
+              "작업목록: %s 대기로 올림 — 보드의 대기로 올리기" if 승격 else
+              "작업목록: %s 우선순위 " + 우선 + " — 보드의 우선순위 바꾸기" if 우선 is not None else "작업목록: %s 새 카드 — 보드의 카드로 만들기")
         msg = ((제목 + "\n\nLoop-Scenario: %s\nLoop-Card-Host: %s") % (선언, os.uname().nodename) if 선언 is not None
                else 제목 + "\n\nLoop-Card-Host: %s" % os.uname().nodename if 덧붙이기 is not None or 할일 is not None
                else (제목 + "\n\nLoop-Card: %s\nLoop-Card-Host: %s") % (카드, 카드, os.uname().nodename))
@@ -11970,6 +12007,18 @@ def 카드_올리기(project, 파일이름, 글="", 승격=False, 잇기=None, �
                 내용 = 승격_글(r.stdout)
                 if 내용 is None:
                     return 끝("올리지 못함", "원격 끝 카드 머리말에 상태 줄이 없다")
+            elif 우선 is not None:
+                if not r.stdout.strip():
+                    return 끝("원격에 없음", "원격 끝에 그 카드가 없다")
+                r = _원격_git(project, "show", "%s:%s" % (tip, rel))
+                if r.returncode:
+                    return 끝("올리지 못함", _끝줄(r))
+                상태 = (remote_front_matter(r.stdout) or {}).get("상태")
+                if 상태 not in 우선_상태:
+                    return 끝("이미 고를 수 없음", 상태 or "상태 모름")
+                내용 = 우선_글(r.stdout, 우선)
+                if 내용 is None:
+                    return 끝("올리지 못함", "원격 끝 카드의 머리말이 깨졌다")
             elif r.stdout.strip():
                 return 끝("올리지 못함", "원격에 같은 이름 카드가 있다")
             sha, why = _카드_커밋(project, tip, 커밋_rel, msg, 내용)
@@ -12149,6 +12198,67 @@ def _승격_처리(서버, item, items, form):
         보이기(줄)
     except Exception as e:                              # noqa: BLE001
         서버.send_error(500, "Internal Error", "대기로 올리다 실패 — %s" % (str(e) or type(e).__name__))
+
+
+def _우선_처리(서버, item, items, form):
+    """`POST /p/<이름>/priority` — 확인 값·카드 이름·우선 값 검사(어긋나면 400) → 이 기기 카드가 아이디어·대기·보류인지 → `우선:` 줄만 바꿔 쓰고
+    원격 끝 위에 그 파일 하나만 올리기 → 결과 줄. 원격 끝에 카드가 없거나 고를 수 없는 상태면 이 기기 파일을 되돌린다."""
+    def g(k):
+        return (form.get(k) or [""])[0]
+
+    def 보이기(줄, 상태=200):
+        if 상태 == 200:
+            서버._돌려보내기(줄)
+            return
+        본문 = '<p>%s</p><p><a href="%s">← 돌아가기</a></p>' % (html.escape(줄), html.escape(서버._돌아갈_곳(), quote=True))
+        서버._그리기(FILE_TEMPLATE % {"name": "우선순위", "body": 본문}, 상태)
+    try:
+        파일, 값 = g("card"), g("우선")
+        if g("confirm") != "1" or not re.fullmatch(r"[^/\\\0]+\.md", 파일) or 파일.startswith((".", "_")) or 값 not in 우선_값:
+            서버.send_error(400, "Bad Request", "확인한 요청이 아니거나 카드 이름·우선 값이 이상하다")
+            return
+        경로 = 카드_경로(item["path"], 파일)
+        try:
+            with open(경로, encoding="utf-8", newline="") as f:
+                옛 = f.read()
+        except OSError:
+            보이기("카드 파일이 이 기기에 없다 — %s" % 파일)
+            return
+        fm = remote_front_matter(옛) or {}
+        if fm.get("상태") not in 우선_상태:
+            보이기("바꾸지 않았다 — %s 은 지금 상태 %s" % (파일, fm.get("상태") or "모름"))
+            return
+        새 = 우선_글(옛, 값)
+        if 새 is None:
+            보이기("바꾸지 않았다 — 머리말이 깨졌다")
+            return
+        try:
+            with open(경로, "w", encoding="utf-8", newline="") as f:
+                f.write(새)
+        except OSError as e:
+            보이기("카드 파일을 쓰지 못함 — %s(우선은 그대로)" % e, 500)
+            return
+        r = 카드_올리기(item["path"], 파일, 우선=값)
+        쓰기_뒤_새로읽기(item["path"], r)
+        if r["결과"] in ("이미 고를 수 없음", "원격에 없음"):
+            try:
+                with open(경로, "w", encoding="utf-8", newline="") as f:
+                    f.write(옛)
+            except OSError:
+                pass
+            줄 = ("올리지 않았다 — 원격 끝에서는 이미 %s(이 기기 파일은 그대로)" % r["까닭"] if r["결과"] == "이미 고를 수 없음"
+                  else "올리지 않았다 — %s(이 기기 파일은 그대로)" % r["까닭"])
+        else:
+            줄 = "%s 우선 %s" % (파일, 값)
+            if r["결과"] == "올림":
+                줄 += " · 원격 저장소에 올림(커밋 %s)" % r["커밋"][:7]
+            elif r["결과"] == "원격 없음":
+                줄 += " · 원격 없음 — 커밋하지 않았다"
+            else:
+                줄 += " · 올리지 못함 — %s(이 기기 파일은 바뀌어 있다)" % r["까닭"]
+        보이기(줄)
+    except Exception as e:                              # noqa: BLE001
+        서버.send_error(500, "Internal Error", "우선순위를 바꾸다 실패 — %s" % (str(e) or type(e).__name__))
 
 
 def _한_줄(v):
@@ -12431,11 +12541,12 @@ def _회고검토_처리(서버, item, items, form):
 _쓰기_잠금 = threading.Lock()
 쓰기_소식 = {}               # {돌아갈 주소: 결과 한 줄} — 쓰기 뒤 303 으로 돌아간 화면이 처음 그려질 때 한 번 보이고 지운다
 쓰기_길 = {"make-card": _카드만들기_처리, "promote": _승격_처리, "link-card": _잇기_처리, "card-request": _요청_처리,
-       "merge": _병합_처리, "declare": _완료선언_처리, "retro-review": _회고검토_처리, "todo-act": _할일_처리}      # 보드가 파일을 바꾸는 길의 유일한 목록
+       "merge": _병합_처리, "declare": _완료선언_처리, "retro-review": _회고검토_처리, "todo-act": _할일_처리,
+       "priority": _우선_처리}      # 보드가 파일을 바꾸는 길의 유일한 목록
 
 
 class 보드서버(작업파일서버):
-    """`/` 첫 화면, `/p/<이름>/…` 그 프로젝트 보드와 카드 화면. 요청마다 그 자리에서 그린다. 파일을 쓰는 길은 회고 화면의 「넘김」·「지켜봄」(`POST /p/hq/retro-review`, 회고 검토 기록에 줄을 덧붙여 판정한 묶음을 보관함으로)과 「병합」(`POST /p/<이름>/merge`)·「완료 선언」(`POST /p/<이름>/declare`)·직접 할 일 카드의 「끝냄」·「미루기」·「할 일 취소」(`POST /p/<이름>/todo-act`)를 더한 여덟이고 — 「카드로 만들기」
+    """`/` 첫 화면, `/p/<이름>/…` 그 프로젝트 보드와 카드 화면. 요청마다 그 자리에서 그린다. 파일을 쓰는 길은 회고 화면의 「넘김」·「지켜봄」(`POST /p/hq/retro-review`, 회고 검토 기록에 줄을 덧붙여 판정한 묶음을 보관함으로)과 「병합」(`POST /p/<이름>/merge`)·「완료 선언」(`POST /p/<이름>/declare`)·직접 할 일 카드의 「끝냄」·「미루기」·「할 일 취소」(`POST /p/<이름>/todo-act`)와 카드 상세의 「우선순위」 바꾸기(`POST /p/<이름>/priority`)를 더한 아홉이고 — 「카드로 만들기」
     (`POST /p/<이름>/make-card`)·「대기로 올리기」(`POST /p/<이름>/promote`)·「이 카드에 잇기」(`POST /p/<이름>/link-card`)·내 할 일의 「답 보내고 이어받기」·「이어받기」·「보류로 두기」와 PR 검토 화면의 「고칠 점 보내고 이어받기」(`POST /p/<이름>/card-request`) 넷이고, 이 기계(127.0.0.1)의 보드 화면이 보낸 요청만 받는다."""
     extra = None
 

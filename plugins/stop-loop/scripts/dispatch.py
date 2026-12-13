@@ -3,7 +3,10 @@
 
 프로젝트 목록(hq 는 `projects.yaml` 의 `workflow: stop-loop`, 플러그인은 `~/.stop-loop/projects.json`)의 프로젝트마다 `docs/backlog/*.md` 카드를 읽어,
 `상태: 대기` 카드를 러너(`bin/runner.py`)에 한 장씩 넘긴다. 동시 상한은 기계 전체에 하나(기본 CAP=4,
-`~/.stop-loop/projects.json` 맨 위 `"maxParallel"` 로 바꾼다). 같은 프로젝트에서는 선행이 끝난 카드가 함께 돌되,
+`~/.stop-loop/projects.json` 맨 위 `"maxParallel"` 로 바꾼다). 상주 배차와 `bin/ship_cards.py` 는 도는 카드를 넘김 표지로 세어 서로의 몫과 손으로 띄운 러너도 든다.
+고르는 순서는 머리말 `우선:`(긴급 > 높음 > 보통 > 낮음) → 대기로 먼저 온 것(상주만) → 파일 이름이다.
+상주 배차는 프로젝트를 돌아가며 한 장씩 집고(긴급 카드 먼저, 다음은 돌고 있는 카드가 없는 프로젝트),
+남은 메모리가 `"minFreeMemoryGB"`(기본 3) 보다 적으면 새 카드를 띄우지 않는다. 같은 프로젝트에서는 선행이 끝난 카드가 함께 돌되,
 카드 본문 「## 시작점」의 저장소 경로가 돌고 있는 카드와 하나라도 같으면 그 카드가 끝날 때까지 기다린다.
 더 돌 것이 없으면 한 줄 요약을 찍고 끝난다.
 
@@ -25,6 +28,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -40,6 +44,8 @@ RUNNER = os.path.join(HERE, "runner.py")
 CAP = 4          # 이 기계의 동시 상한 기본값. 바꾸려면 projects.json 의 maxParallel(max_parallel)
 REHANDOFF_CAP = 3  # 기준 가지 탓으로 멈춘 카드를 카드당 다시 인계하는 횟수. CAP 과 독립이다
 POLL = 1.0       # 실행이 끝났는지 보는 간격(초)
+MIN_FREE_GB = 3  # 새 카드를 띄우려면 남아 있어야 하는 메모리(GB) 기본값. 바꾸려면 projects.json 의 minFreeMemoryGB
+PRIORITY = {"긴급": 0, "높음": 1, "": 2, "낮음": 3}      # 카드 머리말 `우선:` 의 등급 — 작을수록 먼저. 모르는 값은 보통("")
 RESIDENT_EVERY = 60      # 상주 배차의 바퀴 간격(초) — 시험이 바꿔 끼운다
 AUTO_RESUME_WAIT = 600   # 일시적 실패 카드를 자동으로 이어받기 전에 기다리는 초 — 시험이 바꿔 끼운다
 AUTO_MARK = "자동-이어받음.json"   # 실행 폴더 안 표지 — 그 실행이 자동 이어받기를 한 번 받았다는 유일한 근거
@@ -256,6 +262,113 @@ def max_parallel():
     return CAP
 
 
+def min_free_memory_gb():
+    """새 카드를 띄우려면 남아 있어야 하는 메모리(GB) — `PROJECTS_JSON` 맨 위 `minFreeMemoryGB`(0 보다 큰 수), 없으면 MIN_FREE_GB.
+    잘못된 값·깨진 파일이면 한 줄 알리고 MIN_FREE_GB. 파일이 없으면 조용히 MIN_FREE_GB."""
+    try:
+        with open(PROJECTS_JSON, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("맨 위가 JSON 객체가 아니다")
+    except FileNotFoundError:
+        return MIN_FREE_GB
+    except (OSError, ValueError) as e:
+        print("minFreeMemoryGB 를 읽지 못해 %g 로 돈다 — %s 를 고친다 (%s)" % (MIN_FREE_GB, PROJECTS_JSON, e))
+        return MIN_FREE_GB
+    if "minFreeMemoryGB" not in data:
+        return MIN_FREE_GB
+    v = data["minFreeMemoryGB"]
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+        return v
+    print("minFreeMemoryGB 값 %r 은 쓸 수 없어 %g 로 돈다 — %s 맨 위의 \"minFreeMemoryGB\" 를 0 보다 큰 수로 고친다"
+          % (v, MIN_FREE_GB, PROJECTS_JSON))
+    return MIN_FREE_GB
+
+
+_memory_why = ""        # `free_memory_gb` 가 「모름」을 돌려준 까닭 — 알림 줄에 싣는다
+
+
+def _vm_stat():
+    """`vm_stat` 의 출력 — 메모리 명령을 부르는 유일한 자리(시험이 바꿔 끼운다). 실패하면 예외."""
+    return subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=10, check=True).stdout
+
+
+def free_memory_gb():
+    """이 기기의 남은 메모리(GB) — `vm_stat` 의 free + inactive + speculative 쪽 수 × 쪽 크기. 명령이 없거나 실패하거나
+    출력을 해석하지 못하면 None(모름)."""
+    global _memory_why
+    try:
+        out = _vm_stat()
+    except (OSError, subprocess.SubprocessError) as e:
+        _memory_why = str(e)
+        return None
+    size = re.search(r"page size of (\d+) bytes", out)
+    pages = [re.search(r"^Pages %s:\s+(\d+)\." % k, out, re.M) for k in ("free", "inactive", "speculative")]
+    if not size or not all(pages):
+        _memory_why = "vm_stat 출력을 해석하지 못함"
+        return None
+    return sum(int(m.group(1)) for m in pages) * int(size.group(1)) / 2 ** 30
+
+
+def _live_mark_paths(folder):
+    """표지 폴더 하나의 산 표지 경로 집합(파일 이름은 `runner.mark_path` 와 같은 NFC). 못 읽으면 빈 집합."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return set()
+    return {os.path.join(folder, unicodedata.normalize("NFC", n)) for n in names
+            if n.endswith(".md.json") and runner.mark_live(os.path.join(folder, n))}
+
+
+def machine_running(own=()):
+    """이 기기에서 돌고 있는 카드 수 — 넘김 표지 자리의 모든 프로젝트의 산 표지에 `own`(자기가 띄운 `(프로젝트 경로, 카드 파일)`)을
+    겹치지 않게 더한다. 표지 자리가 꺼져 있으면 `own` 만 센다."""
+    if not HANDED_DIR:
+        return len(set(own))
+    got = {_mark_path(p, f) for p, f in own}
+    try:
+        folders = os.listdir(HANDED_DIR)
+    except OSError:
+        folders = []
+    for name in folders:
+        got |= _live_mark_paths(os.path.join(HANDED_DIR, name))
+    return len(got)
+
+
+def project_running(project_path, own=()):
+    """프로젝트 하나에서 돌고 있는 카드 수 — `machine_running` 과 같은 방식."""
+    mine = {(p, f) for p, f in own if os.path.abspath(p) == os.path.abspath(project_path)}
+    if not HANDED_DIR:
+        return len(mine)
+    folder = os.path.dirname(_mark_path(project_path, "x"))
+    return len({_mark_path(p, f) for p, f in mine} | _live_mark_paths(folder))
+
+
+def priority_rank(value):
+    """카드 `우선:` 값의 등급(작을수록 먼저). 비었거나 모르는 값은 보통."""
+    return PRIORITY.get((value or "").strip(), PRIORITY[""])
+
+
+def waited_since(src):
+    """`{카드 파일: 대기로 온 때(초)}` — 그 파일의 `상태:` 대기 줄이 바뀐 가장 최근 커밋의 때. 지금 대기인 카드에게는 대기가 된 때다.
+    git 이 실패하거나 기록에 없으면 그 카드는 없다(모름). 예외를 내지 않는다."""
+    try:
+        res = subprocess.run(["git", "-C", src, "-c", "core.quotepath=false", "log", "-G^상태: *대기 *$", "--format=@%ct",
+                              "--name-only", "--relative", "--", "docs/backlog"],
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if res.returncode:
+        return {}
+    out, when = {}, None
+    for line in res.stdout.splitlines():
+        if line.startswith("@"):
+            when = int(line[1:])
+        elif when is not None and os.path.dirname(line) == "docs/backlog":
+            out.setdefault(unicodedata.normalize("NFC", os.path.basename(line)), when)   # 로그는 새 것부터다
+    return out
+
+
 _PATH_EXT = r"\.(?:md|py|json|yaml|yml|sh|js|ts|html|txt)"
 
 
@@ -302,7 +415,7 @@ def read_cards(project_path):
         except (OSError, UnicodeDecodeError):
             return [], "카드를 읽지 못함: %s" % fname
         cards.append({"file": fname, "path": path, "시작점": starts, **{k: head.get(k, "")
-                      for k in ("상태", "시나리오", "요소", "선행", "기기")}})
+                      for k in ("상태", "시나리오", "요소", "선행", "기기", "우선")}})
     return cards, None
 
 
@@ -431,7 +544,7 @@ def effective_starts(card, shared):
     return starts
 
 
-def pick_next(cards, handed, live=frozenset(), held=frozenset(), lists=None, device="", opened=frozenset(), shared=()):
+def pick_next(cards, handed, live=frozenset(), held=frozenset(), lists=None, device="", opened=frozenset(), shared=(), since=None):
     """(집을 카드 또는 None, 건너뛴 까닭 또는 None).
 
     live = 이번 배차가 넘겨 아직 끝나지 않은 카드 경로. 돌고 있는 카드 = 상태 진행 또는 live.
@@ -442,6 +555,7 @@ def pick_next(cards, handed, live=frozenset(), held=frozenset(), lists=None, dev
     겹치지 않는 다른 카드와 재인계는 막지 않는다. 그것 때문에만 못 집으면 까닭은 `WAIT_PR`.
     돌고 있는 카드와 `시작점` 경로가 하나라도 같은 카드는 집지 않는다(시작점이 비면 겹치지 않는다) — 낱장·시나리오 카드 모두.
     shared = 설정 `sharedFiles` 규칙(`shared_files`). 있으면 겹침 경로를 `effective_starts` 로 넓혀 센다.
+    since = `waited_since` 결과. 고를 수 있는 카드 사이의 순서는 `우선:` 등급 → 대기로 먼저 온 것(모르면 뒤) → 파일 이름이다.
     """
     mine = [c for c in cards if not _other_device(c, device)]
     running = [c for c in mine if c["상태"] == "진행" or c["path"] in live]
@@ -452,13 +566,19 @@ def pick_next(cards, handed, live=frozenset(), held=frozenset(), lists=None, dev
                and c["시나리오"] not in held and not busy.intersection(effective_starts(c, shared))]
     ready = [c for c in pending if not waiting.intersection(effective_starts(c, shared))]
     if ready:
-        return min(ready, key=lambda c: c["file"]), None
+        since = since or {}
+        return min(ready, key=lambda c: (priority_rank(c.get("우선")), _waited(since, c), c["file"])), None
     if running:
         return None, skip
     if len(pending) > len(ready):
         return None, WAIT_PR
     others = any(_other_device(c, device) and c["상태"] == "대기" and c["path"] not in handed for c in cards)
     return (None, OTHER_DEVICE) if others else (None, None)
+
+
+def _waited(since, card):
+    """그 카드가 대기로 온 때. 모르면 무한대 — 아는 카드보다 뒤다."""
+    return since.get(unicodedata.normalize("NFC", card["file"]), float("inf"))
 
 
 def set_scenario_status(plan_dir, no, value):
@@ -1198,6 +1318,18 @@ class _Resident:
         self.marked = {}         # 프로젝트 이름 → 산 넘김 표지가 있는 카드 파일 이름(`marked`) — 잠금 안에서 바퀴마다 다시 읽는다
         self.wheel, self.stop, self.drift = 0, False, ""
         self.cap = max_parallel()
+        self.turn = None         # 마지막으로 카드를 받은 프로젝트 이름 — 바퀴를 넘어 이어진다
+        self.since = {}          # 프로젝트 이름 → `waited_since` 결과, 바퀴마다 새로
+        self.lowmem = False      # 이 바퀴에 메모리가 모자라 새 카드를 더 띄우지 않는다
+        self.memory_told = False # 메모리를 못 읽었다는 줄을 이 바퀴에 찍었는가
+
+    def own(self):
+        """이 배차가 띄워 아직 거두지 않은 `(프로젝트 경로, 카드 파일)` 들."""
+        return [(self.paths[name], card["file"]) for name, _, card in self.running.values()]
+
+    def full(self):
+        """기기 전체에서 도는 카드가 상한에 닿았는가."""
+        return machine_running(self.own()) >= self.cap
 
     def write(self):
         data = {"기기": this_machine(), "때": dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "바퀴": self.wheel,
@@ -1226,12 +1358,13 @@ class _Resident:
                     backlog.tidy(self.paths[name], 실행=True, src=self.srcs.get(name))     # 병합된 카드를 완료로, 끝 보고 방아쇠
                     endreport.auto(self.paths[name], src=self.srcs.get(name))
 
-    def visit(self, name, path, device):
+    def prepare(self, name, path, device):
+        """프로젝트 하나를 원격과 맞추고 요청·정리·승격·자동 이어받기를 마친다. 새 카드를 집을 수 있으면 카드 자리(`source`), 아니면 None."""
         if name in self.dead:
             account = runner.load_models(path).get("_githubAccount")
             if account and not gh_token(account):
                 self.skipped[name] = "계정 토큰 없음"
-                return
+                return None
             self.dead.discard(name)
         src, whys, live, self.blocked[name] = source(path, keep={f for n, f in self.running if n == name} | marked(path))
         self.marked[name] = marked(path)
@@ -1239,7 +1372,7 @@ class _Resident:
             self.skipped[name] = why
         self.srcs[name] = src
         if not live:
-            return
+            return None
         self.requests(name, path, src)
         backlog.tidy(path, 실행=True, src=src)
         for line in promote(path, name, src, self.blocked[name]):
@@ -1252,8 +1385,99 @@ class _Resident:
             if line not in self.prev_shown:
                 print(line)
         self.auto_resume(name, path, src)
-        while len(self.running) < self.cap and self.take(name, path, src, device):
-            pass
+        self.since[name] = waited_since(src)        # 승격까지 마친 뒤에 읽는다
+        return src
+
+    def fill(self, pool, order):
+        """자리가 남는 동안 프로젝트를 돌아가며 한 번에 한 장씩 집는다. `pool` = {이름: (경로, 카드 자리, 기기)} — 집을 것이 없다고
+        답한 프로젝트는 빠진다. `order` = 프로젝트 목록 순서."""
+        while pool:
+            with machine_lock() as ok:
+                if not ok:
+                    for name in pool:
+                        self.skipped[name] = LOCK_BUSY
+                    return
+                if self.full():
+                    return
+                for name, (path, _, _) in pool.items():
+                    self.marked[name] = marked(path)
+                name = self.next_project(pool, order)
+                before = len(self.running)
+                try:
+                    more = self.take(name, *pool[name])
+                except Exception as e:        # noqa: BLE001 — 한 프로젝트의 탈이 상주를 죽이지 않는다
+                    self.skipped[name] = "오류: %s" % e
+                    more = False
+                if len(self.running) > before:
+                    self.turn = name
+                if not more:
+                    del pool[name]
+            self.write()
+            if self.lowmem:
+                return
+
+    def next_project(self, pool, order):
+        """다음에 집을 프로젝트 — ① 고를 수 있는 긴급 카드가 있는 프로젝트(그 카드가 대기로 먼저 온 것부터, 모르면 목록 순)
+        ② 돌고 있는 카드가 없는 프로젝트 ③ 그 밖. ②·③ 안에서는 `turn` 의 다음부터 목록 순."""
+        start = order.index(self.turn) + 1 if self.turn in order else 0
+
+        def key(name):
+            path, src, device = pool[name]
+            try:
+                urgent = self.urgent(name, path, src, device)
+            except Exception:             # noqa: BLE001 — 훑기의 탈은 `take` 가 다시 만나 까닭을 남긴다
+                urgent = None
+            if urgent is not None:
+                return 0, urgent, order.index(name)
+            busy = 1 if project_running(path, self.own()) else 0
+            return 1, busy, (order.index(name) - start) % len(order)
+        return min(pool, key=key)
+
+    def urgent(self, name, path, src, device):
+        """지금 집을 수 있는 긴급 카드가 있으면 그 카드가 대기로 온 때(모르면 무한대), 없으면 None."""
+        cards, why = read_cards(src)
+        if why or not any(c["상태"] == "대기" and priority_rank(c["우선"]) == PRIORITY["긴급"] for c in cards):
+            return None
+        card, _ = self.pick(name, path, src, device, cards)
+        if card is None or priority_rank(card["우선"]) != PRIORITY["긴급"]:
+            return None
+        return _waited(self.since.get(name, {}), card)
+
+    def pick(self, name, path, src, device, cards):
+        """`cards` 에서 지금 집을 대기 카드 `(카드, 건너뛴 까닭)`."""
+        at = lambda keys: _at(src, name, keys)        # noqa: E731
+        blocked = _at(src, name, {(name, f) for f in self.blocked.get(name, ())})
+        others = {(name, f) for f in self.marked.get(name, ())} - set(self.running)   # 다른 배차가 넘겨 도는 카드
+        opened, pr_why = set(), {}
+        if any(c["상태"] == "검토" for c in cards):
+            opened, pr_why = open_prs(path, cards, _project_env(path))
+        card, why = pick_next(cards, at(self.handed | self.skipwheel | others) | blocked, at(set(self.running) | others),
+                              held(path, src), lists(src),
+                              device=device, opened=opened, shared=shared_files(src), since=self.since.get(name))
+        if why == WAIT_PR and pr_why:
+            why = next(iter(pr_why.values()))
+        return card, why
+
+    def memory_short(self):
+        """남은 메모리가 기준보다 적으면 까닭을 건너뜀에 남기고 True. 모르면 바퀴에 한 번 알리고 False."""
+        free = free_memory_gb()
+        if free is None:
+            if not self.memory_told:
+                self.memory_told = True
+                print("남은 메모리를 읽지 못해 maxParallel 만으로 돈다 — %s" % (_memory_why or "까닭 모름"), flush=True)
+            return False
+        need = min_free_memory_gb()
+        if free >= need:
+            return False
+        self.lowmem = True
+        self.skipped["남은 메모리"] = "남은 메모리 %.1fGB 가 기준 %gGB 보다 적어 새 카드를 띄우지 않음" % (free, need)
+        return True
+
+    def visit(self, name, path, device):
+        """프로젝트 하나만 맞추고 집는다 — 바퀴(`run`)의 두 단계를 한 프로젝트에 대해."""
+        src = self.prepare(name, path, device)
+        if src:
+            self.fill({name: (path, src, device)}, [name])
 
     def auto_resume(self, name, path, src):
         """일시적 실패로 멈춘 이 기기의 보류 카드를 AUTO_RESUME_WAIT 초 기다린 뒤 실행마다 한 번 `--resume` 으로 잇는다.
@@ -1273,7 +1497,7 @@ class _Resident:
                 continue
             live.add(key)
             first = self.seen.setdefault(key, _mono())
-            if _mono() - first < AUTO_RESUME_WAIT or len(self.running) >= self.cap:
+            if _mono() - first < AUTO_RESUME_WAIT or self.full():
                 continue
             stem = os.path.splitext(fname)[0]
             wd, _ = runner.pick_run_dir("%s.%s" % (path.rstrip("/"), stem), stem)
@@ -1352,7 +1576,7 @@ class _Resident:
             if card_file in self.blocked.get(name, ()) or not is_my_card(head.get("돈기계")):
                 continue
             key = (name, card_file)
-            if key in self.running or card_file in self.marked.get(name, ()) or len(self.running) >= self.cap:
+            if key in self.running or card_file in self.marked.get(name, ()) or self.full():
                 continue
 
             def result(결과, 까닭="", **more):
@@ -1417,7 +1641,7 @@ class _Resident:
                                  {"file": card_file, "path": card_path})
 
     def take(self, name, path, src, device):
-        """카드 하나를 `src`(`source`)에서 집어 러너를 띄웠으면 True."""
+        """카드 하나를 `src`(`source`)에서 집어 러너를 띄웠으면(또는 그 카드를 빼고 다시 볼 것이 있으면) True."""
         cards, why = read_cards(src)
         at = lambda keys: _at(src, name, keys)        # noqa: E731
         blocked = _at(src, name, {(name, f) for f in self.blocked.get(name, ())})
@@ -1425,16 +1649,9 @@ class _Resident:
         for c in cards:
             if _key(name, c) in self.handed and _key(name, c) not in self.running and c["상태"] != "대기":
                 self.handed.discard(_key(name, c))
-        card, pr_why = None, {}
+        card = None
         if not why:
-            opened = set()
-            if any(c["상태"] == "검토" for c in cards):
-                opened, pr_why = open_prs(path, cards, _project_env(path))
-            card, why = pick_next(cards, at(self.handed | self.skipwheel | others) | blocked, at(set(self.running) | others),
-                                  held(path, src), lists(src),
-                                  device=device, opened=opened, shared=shared_files(src))
-            if why == WAIT_PR and pr_why:
-                why = next(iter(pr_why.values()))
+            card, why = self.pick(name, path, src, device, cards)
         again = False
         if card is None and not (why and why not in (None, "진행 카드 있어 건너뜀", OTHER_DEVICE, WAIT_PR)):
             head = _head(src)
@@ -1457,6 +1674,10 @@ class _Resident:
         if board.front_matter(card["path"]).get("상태", "") != ("보류" if again else "대기"):
             self.skipwheel.add(key)        # 그 사이 다른 배차가 집었다 — 띄우지 않는다
             return True
+        if self.memory_short():            # 넘김 표지·재인계 횟수를 쓰기 전에 본다
+            if again:
+                self.probed.pop((name, card["file"]), None)     # 메모리가 돌아온 바퀴에 다시 판정한다
+            return False
         if not check_account(path, card["path"]):
             self.dead.add(name)
             self.skipped[name] = "계정 토큰 없음"
@@ -1487,6 +1708,7 @@ class _Resident:
             self.drift = version_drift() or ""
             self.stop = os.path.exists(STOP_FILE)
             self.skipped, self.skipwheel, self.cur_shown = _Why(), set(), set()
+            self.since, self.lowmem, self.memory_told = {}, False, False
             self.reap()
             self.write()
             if not (self.stop or self.drift):
@@ -1497,16 +1719,23 @@ class _Resident:
                     self.skipped["프로젝트 목록"] = "프로젝트 목록을 읽지 못함: %s (%s)" % (PROJECTS_JSON, e)
                     projects = []
                 self.paths.update(dict(projects))
+                pool = {}             # 모든 프로젝트를 맞춘 뒤에 집는다 — 뒤 프로젝트의 긴급 카드를 먼저 알아야 한다
                 for name, path in projects:
                     try:
                         with machine_lock() as ok:
                             if ok:
-                                self.visit(name, path, devices.get(name, ""))
+                                src = self.prepare(name, path, devices.get(name, ""))
+                                if src:
+                                    pool[name] = (path, src, devices.get(name, ""))
                             else:
                                 self.skipped[name] = LOCK_BUSY
                     except Exception as e:        # noqa: BLE001 — 한 프로젝트의 탈이 상주를 죽이지 않는다
                         self.skipped[name] = "오류: %s" % e
                     self.write()
+                try:
+                    self.fill(pool, [name for name, _ in projects])
+                except Exception as e:            # noqa: BLE001
+                    self.skipped["배차"] = "오류: %s" % e
             self.prev_shown = self.cur_shown
             self.write()
             if wheels is not None and self.wheel >= wheels:

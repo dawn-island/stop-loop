@@ -1,8 +1,8 @@
 # 플러그인 판
 
-- 판: 0.39.0
-- 정본 커밋: 5c1bf75e151337b7078951badf83c9d601e4675e
-- 만든 날짜: 2026-12-09
+- 판: 0.40.0
+- 정본 커밋: 9ccb9774f8554c20bb1598e86e8048f559ed1aef
+- 만든 날짜: 2026-12-13
 
 ## 담은 것
 
@@ -20,6 +20,7 @@
 - `scripts/dispatch.py`
 - `scripts/doctor.py`
 - `scripts/endreport.py`
+- `scripts/events.py`
 - `scripts/featuremap_check.py`
 - `scripts/ledger.py`
 - `scripts/machine_state.py`
