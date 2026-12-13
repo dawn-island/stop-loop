@@ -1764,8 +1764,21 @@ def _summary(started, results, skipped):
     return line
 
 
+HELP = """사용법: python3 dispatch.py [--상주 | --상주-켜기 | --상주-끄기]
+
+배차 — 등록된 프로젝트의 대기 카드를 러너에 넘긴다. 옵션이 없으면 빌 때까지 한 번 돌고 끝난다.
+
+  --상주              끝나지 않고 60초마다 원격을 받아 병합 카드를 정리하고 대기 카드를 띄운다
+  --상주-켜기         로그인 때 상주 배차가 뜨게 하는 항목을 쓰고 등록한다
+  --상주-끄기         로그인 자동 실행 항목을 내리고 지운다
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
 def main(argv=None, wheels=None):
     argv = list(argv or [])
+    if "-h" in argv or "--help" in argv:
+        print(HELP)
+        return 0
     if "--상주-켜기" in argv:
         return 상주_켜기()
     if "--상주-끄기" in argv:

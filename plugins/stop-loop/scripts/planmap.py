@@ -13,6 +13,7 @@
 「겹침」은 선행 가운데 바로 뒤에 `(겹침)` 이 붙은 것(같은 파일을 고쳐 차례만 지키는 관계) — 이름은 「선행」·「다른 시나리오 선행」과 같은 꼴이다.
 """
 import re
+import sys
 
 NOT_CARD = "(카드 아님)"
 KINDS = {k.replace(" ", ""): k for k in ("외부 대기", "다른 곳의 카드", "사람", "카드")}
@@ -132,3 +133,17 @@ def ledger(text):
             return [{name: _clean(cells[i]) if i < len(cells) else "" for i, name in enumerate(header)}
                     for cells in rows if cells[0] and not cells[0].startswith("{")]
     return []
+
+
+HELP = """사용법: python3 planmap.py [-h | --help]
+
+planmap.py 는 명령으로 부르는 것이 아니라 보드·배차가 가져다 쓰는 모듈이다.
+
+  scenario(글)        시나리오 문서(docs/plan/SC-*.md)에서 행위자·외부·요소를 읽는 함수
+  ledger(글)          외부 서비스 대장(docs/plan/외부.md)의 표를 읽는 함수
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
+if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(HELP)

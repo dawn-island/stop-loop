@@ -131,7 +131,18 @@ def register(proj):
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
+HELP = """사용법: python3 setup_project.py [<프로젝트 뿌리>]
+
+프로젝트에 STOP-LOOP 를 세우고 CLAUDE.md 표준 구간을 플러그인 판으로 맞춘다. 커밋하지 않는다.
+
+  프로젝트 뿌리       세울 프로젝트 폴더 (없으면 지금 폴더)
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
 def main(argv, plugin_root=None):
+    if "-h" in argv or "--help" in argv:
+        print(HELP)
+        return 0
     if len(argv) > 1:
         print(USAGE, file=sys.stderr)
         return 2

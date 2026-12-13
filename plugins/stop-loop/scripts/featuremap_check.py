@@ -146,7 +146,18 @@ def check(root):
             + check_headers(rs, root))
 
 
+HELP = """사용법: python3 featuremap_check.py [프로젝트 경로]
+
+기능맵이 코드와 맞는지 검사한다. 통과·기능맵 없음은 0, 어긋남은 1 로 끝난다.
+
+  프로젝트 경로       검사할 프로젝트 폴더 (없으면 지금 폴더)
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
 def main(argv):
+    if "-h" in argv or "--help" in argv:
+        print(HELP)
+        return 0
     out = check(argv[0] if argv else ".")
     if out is None:
         print("기능맵 없음 — 건너뜀")

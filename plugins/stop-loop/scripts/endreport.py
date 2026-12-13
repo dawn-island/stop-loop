@@ -461,8 +461,20 @@ def _없음():
     yield None, None, []
 
 
+HELP = """사용법: python3 endreport.py <프로젝트 경로> <SC-nn>
+
+끝 보고 — 시나리오의 완료 기준 명령을 돌려 보고 docs/plan/끝보고-SC-nn.md 를 쓴다.
+
+  프로젝트 경로       시나리오와 카드가 있는 프로젝트 폴더
+  SC-nn               끝 보고를 쓸 시나리오 번호
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
 def main(argv, src=None):
     """`src` 를 주면(배차의 거울) 시나리오·카드·개선 모음을 거기서 읽고, 보고서는 프로젝트 사본 `docs/plan/` 에 쓴다."""
+    if "-h" in argv or "--help" in argv:
+        print(HELP)
+        return 0
     if len(argv) != 2 or not re.fullmatch(r"SC-\d{2}", argv[1]):
         print("사용법: python3 bin/endreport.py <프로젝트 경로> <SC-nn>")
         return 2

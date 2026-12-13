@@ -170,7 +170,19 @@ def _note_card(project, url):
         fh.write(("" if text.endswith("\n") else "\n") + PREFIX + url + "\n")
 
 
+HELP = """사용법: python3 report_workflow.py [프로젝트 경로] [--올리기]
+
+PR 본문의 워크플로우 몫을 회사 정보 검사 뒤 공개 저장소 이슈로 올린다. 플러그인 안에서만 돈다.
+
+  프로젝트 경로       PR 을 읽을 프로젝트 폴더 (없으면 지금 폴더). 옵션이 없으면 올릴 문장만 보여 준다
+  --올리기            사람이 확인한 뒤 깨끗한 줄만 실제로 올린다
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
 def main(argv, plugin_root=None):
+    if "-h" in argv or "--help" in argv:
+        print(HELP)
+        return 0
     flags = [a for a in argv if a.startswith("--")]
     args = [a for a in argv if not a.startswith("--")]
     post = "--올리기" in flags

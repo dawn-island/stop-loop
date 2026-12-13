@@ -185,7 +185,18 @@ def format_file_table(rows):
                    [[r["file"], str(r["count"]), r["kinds"]] for r in rows])
 
 
+HELP = """사용법: python3 ledger.py <저장소> [저장소…]
+
+여러 실행의 판정 파일을 git 이력에서 모아 되풀이된 지적을 표로 찍는다.
+
+  저장소              읽을 git 저장소 폴더 (하나 이상)
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
 def main(argv):
+    if "-h" in argv or "--help" in argv:
+        print(HELP)
+        return 0
     if not argv:
         print("저장소를 하나 이상 지정한다.", file=sys.stderr)
         return 1

@@ -6153,13 +6153,13 @@ def main(argv):
 
 def _main(argv):
     ap = argparse.ArgumentParser()
-    ap.add_argument("project")
-    ap.add_argument("issue")
-    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("project", help="대상 프로젝트 폴더")
+    ap.add_argument("issue", help="돌릴 작업 카드(이슈) 파일 경로")
+    ap.add_argument("--dry-run", action="store_true", help="세션을 띄우지 않고 단계·담당·모델·산출물만 찍는다")
     ap.add_argument("--resume", action="store_true",
                     help="산출물이 있는 스테이지는 건너뛴다 (게이트는 통과한 것만)")
     ap.add_argument("--screen", action="store_true", help="화면 영역이 켜진 작업")
-    ap.add_argument("--config-dir", default="~/.claude")
+    ap.add_argument("--config-dir", default="~/.claude", help="세션이 쓸 Claude 설정 폴더 (기본 ~/.claude)")
     a = ap.parse_args(argv)
 
     root = os.path.abspath(os.path.expanduser(a.project))

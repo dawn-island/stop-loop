@@ -217,5 +217,16 @@ def 기기_모으기(projects=None, now=None):
             "프로젝트들": {_프로젝트_이름(p, 목록): 모으기(p) for p in projects}}
 
 
+HELP = """사용법: python3 machine_state.py [프로젝트 경로 ...]
+
+이 기기의 배차·플러그인 판·프로젝트마다 올리지 않은 작업을 JSON 으로 찍는다. 읽기만 한다.
+
+  프로젝트 경로       상태를 모을 프로젝트 폴더들 (없으면 ~/.stop-loop/projects.json 에 등록된 프로젝트)
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
 if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(HELP)
+        sys.exit(0)
     print(json.dumps(기기_모으기(sys.argv[1:] or None), ensure_ascii=False, indent=1))

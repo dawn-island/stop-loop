@@ -206,8 +206,19 @@ def render(rows, logs=None, waits=None):
     return "\n".join(lines)
 
 
+HELP = """사용법: python3 runcost.py <프로젝트 저장소 경로>
+
+소각 커밋 이력에서 카드별·단계별 시간과 비용을 모아 찍는다. 읽기 전용.
+
+  프로젝트 저장소 경로  읽을 git 저장소 폴더
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
 def main(argv):
     """FN-04 — 종료 코드 0(성공·소각 없음) 또는 2(인자·저장소 오류)."""
+    if "-h" in argv or "--help" in argv:
+        print(HELP)
+        return 0
     if len(argv) != 1:
         print("사용: python3 bin/runcost.py <프로젝트 저장소 경로>")
         return 2

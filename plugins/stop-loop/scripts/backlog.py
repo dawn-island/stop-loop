@@ -220,7 +220,21 @@ def pull_issues(hq):
     return 0, lines
 
 
+HELP = """사용법: python3 backlog.py 정리 [프로젝트 경로] [--실행]
+        python3 backlog.py 가져오기 [hq 경로]
+
+작업목록 정리 — 병합된 카드를 완료로 옮기고 다 쓴 작업 폴더·가지를 치운다. 경로가 없으면 지금 폴더다.
+
+  정리                병합된 카드와 치울 작업 폴더·가지를 보여준다 (--실행 이 없으면 미리보기)
+  --실행              정리에 붙이면 실제로 고치고 지운다
+  가져오기            플러그인 저장소의 열린 이슈를 아이디어 카드로 옮긴다
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
 def main(argv):
+    if "-h" in argv or "--help" in argv:
+        print(HELP)
+        return 0
     args = [a for a in argv if not a.startswith("--")]
     실행 = "--실행" in argv
     if args and args[0] == "가져오기":

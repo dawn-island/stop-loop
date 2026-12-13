@@ -228,7 +228,18 @@ def _render(i):
     return line
 
 
+HELP = """사용법: python3 doctor.py [<프로젝트 경로>]
+
+설치 점검 — 이 기계와 프로젝트가 러너를 돌릴 준비가 됐는지 읽기만 해서 알려 준다.
+
+  프로젝트 경로       점검할 프로젝트 폴더 (없으면 지금 폴더)
+  -h, --help          이 사용법을 찍고 끝난다 (아무 일도 하지 않는다)"""
+
+
 def main(argv):
+    if "-h" in argv or "--help" in argv:
+        print(HELP)
+        return 0
     project = os.path.abspath(os.path.expanduser(argv[0])) if len(argv) == 1 else (
         os.path.abspath(".") if not argv else None)
     if not project or not os.path.isdir(project):
