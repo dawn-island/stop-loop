@@ -2276,6 +2276,8 @@ LIST_FILE = os.path.expanduser("~/.stop-loop/projects.json")
 BOARD_HEADER = "X-Stop-Loop-Board"
 LAUNCH_DIR = os.path.expanduser("~/Library/LaunchAgents")
 LAUNCH_LABEL = "dawn-island.stop-loop.board"
+등록_시도 = 10          # 상주 켜기의 `bootstrap` 횟수 — 앞 서비스가 다 내려가기 전에는 오류 5 다
+등록_간격 = 1.0         # 초. 모두 9초를 기다린다 — launchd 가 강제로 끝내는 상한(exit timeout 5초)보다 길다
 
 
 def watched_projects():
@@ -13034,6 +13036,16 @@ def _launchctl(args):
         return 1, str(e)
 
 
+def _상주_등록(domain, path):
+    """로그인 항목 등록 — (종료 코드, 오류 글). `bootout` 은 앞 서비스가 다 내려가기 전에 돌아오므로, 오류 5 면 잠깐 기다렸다 다시 한다."""
+    for 남은 in reversed(range(등록_시도)):
+        rc, err = _launchctl(["bootstrap", domain, path])
+        if rc != 5 or not 남은:
+            break
+        time.sleep(등록_간격)
+    return rc, err
+
+
 def _상주_PATH():
     """등록 파일에 적을 PATH — 켜는 순간의 PATH 에 지금 파이썬의 폴더가 빠져 있으면 앞에 더한다. launchd 의 기본 PATH 는 gh 가 있는 폴더를 담지 않는다."""
     경로 = os.environ.get("PATH") or os.defpath
@@ -13051,7 +13063,7 @@ def 상주_켜기():
                        "EnvironmentVariables": {"PATH": _상주_PATH()}}, f)
     domain = "gui/%d" % os.getuid()
     _launchctl(["bootout", "%s/%s" % (domain, LAUNCH_LABEL)])      # 이미 있으면 내린다 — 없어서 실패해도 무방
-    rc, err = _launchctl(["bootstrap", domain, path])
+    rc, err = _상주_등록(domain, path)
     if rc:
         print("로그인 항목을 등록하지 못했다: %s" % err)
         return 1

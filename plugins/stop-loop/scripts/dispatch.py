@@ -1260,7 +1260,7 @@ def 상주_켜기():
                        "EnvironmentVariables": {"PATH": board._상주_PATH()}}, f)
     domain = "gui/%d" % os.getuid()
     board._launchctl(["bootout", "%s/%s" % (domain, LAUNCH_LABEL)])      # 이미 있으면 내린다 — 없어서 실패해도 무방
-    rc, err = board._launchctl(["bootstrap", domain, path])
+    rc, err = board._상주_등록(domain, path)
     if rc:
         print("로그인 항목을 등록하지 못했다: %s" % err)
         return 1
