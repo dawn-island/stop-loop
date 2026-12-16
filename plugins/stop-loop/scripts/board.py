@@ -2825,8 +2825,6 @@ def 연결_확인(주소, 설정, 막힘="", 계정="", 종료=0, 글=""):
         return [{"까닭": "원격(origin)이 없어 다른 기기에서 상태가 안 보임", "고칠": "git remote add origin <주소>"}]
     설정 = 설정 if isinstance(설정, dict) else {}
     out = []
-    if 설정.get("handoff") == "local":
-        out.append({"까닭": "handoff local 이라 원격에 상태가 안 올라옴", "고칠": '"handoff": "pr" 넣기'})
     if not 계정:
         a = 설정.get("githubAccount")
         계정 = a.strip() if isinstance(a, str) else ""
@@ -2872,6 +2870,12 @@ def _거울_끝(mirror, base):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def _사본이_참(project, cfg, base, tip):
+    """handoff local 이고 작업 사본의 기준 가지가 원격 끝을 품었는가 — 이 기기가 돌리는 사본이라 원격보다 새롭거나 같다.
+    올리는 local 프로젝트를 다른 기기에서 보면 사본이 원격 끝을 못 품었으니 원격을 읽는다."""
+    return cfg.get("handoff") == "local" and _원격_git(project, "merge-base", "--is-ancestor", tip, "refs/heads/" + base).returncode == 0
+
+
 def read_remote(project):
     """프로젝트 원격(origin)의 기준 가지에 있는 `docs/backlog/*.md` 의 머리말과 제목 — 그림 하나. 예외를 내지 않는다.
 
@@ -2912,7 +2916,7 @@ def read_remote(project):
         mirror = _거울_경로(project)
         old = REMOTE.get(os.path.abspath(project))
         if (old and "설정" in old and (old.get("설정끝") if old.get("없음") else old.get("끝")) == tip and old.get("가지") == base
-                and _거울_끝(mirror, base) == tip and (cfg.get("handoff") == "local") == bool(old.get("없음"))):
+                and _거울_끝(mirror, base) == tip and _사본이_참(project, cfg, base, tip) == bool(old.get("없음"))):
             return 싣기({**{k: v for k, v in old.items() if k != "시도"}, "때": old["때"] if old.get("없음") else dt.datetime.now(), "오류": ""})   # 끝이 같다 — 받기·설정·카드 읽기·커밋 때 읽기를 하지 않는다
         if not os.path.isdir(mirror):
             why = _거울_만들기(project, url, base, env)
@@ -2932,7 +2936,7 @@ def read_remote(project):
             if not isinstance(설정, dict):
                 설정 = {}
         cfg = 설정 if isinstance(설정, dict) else _프로젝트_설정(project)
-        if cfg.get("handoff") == "local":
+        if _사본이_참(project, cfg, base, tip):
             # 「없음」 그림은 `끝` 을 담지 않는다 — `끝` 이 있으면 이력·열쇠·묶음 읽기가 출처를 거울로 바꾼다. 읽은 끝은 `설정끝` 에 둔다
             return 싣기({**_그림_없음(), "설정끝": tip, "가지": base, "설정": 설정})
         r = _원격_git(mirror, "ls-tree", "-z", "--name-only", tip, "--", "docs/backlog/", "docs/backlog/_요청/")
