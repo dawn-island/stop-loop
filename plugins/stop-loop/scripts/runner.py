@@ -1745,6 +1745,91 @@ def _push_local(root, rel, card, mine):
     return "원격 없음", "", sha
 
 
+def _claim_judge(remote, device):
+    """원격(또는 기준 가지) 카드 머리말 `remote` 를 보고 `("선점함"|"이미 내 것"|"남이 집음", 까닭)`. 선점함은 아직 올리기 전 — 집을 수 있다는 뜻."""
+    state, who = remote.get("상태", ""), remote.get("돈기계", "")
+    if state == "대기":
+        return "선점함", ""
+    if state == "진행" and who == device:
+        return "이미 내 것", ""
+    return "남이 집음", "원격에서 이미 %s(돈기계 %s)" % (state or "모름", who or "없음")
+
+
+def claim_remote(path, device):
+    """배차가 새 대기 카드를 러너에 넘기기 전에 그 카드를 원격 기준 가지에 `진행`·`돈기계: device` 로 먼저 올린다.
+
+    `(종류, 까닭)` — 종류는 `선점함`·`이미 내 것`·`남이 집음`·`닿지 못함`. 예외를 내지 않는다.
+    원격이 이미 대기가 아니면 올리지 않는다. 올리는 사이 다른 기계가 먼저 올려 밀리면 원격을 다시 받아 처음부터 판정한다.
+    원격이 없거나 인계 방식이 local 이면 이 기계의 기준 가지로 같은 판정을 한다. 작업 사본의 색인·파일·`HEAD` 는 건드리지 않는다."""
+    if not CARD_PUSH_DIR:
+        return "닿지 못함", "꺼짐"
+    try:
+        path = os.path.abspath(path)
+        top = _card_git(os.path.dirname(path), "rev-parse", "--show-toplevel", timeout=CARD_GIT_TIMEOUT)
+        if top.returncode:
+            return "닿지 못함", "저장소가 아니다"
+        root = top.stdout.strip()
+        rel = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
+        if _card_git(root, "ls-files", "--error-unmatch", "--", rel).returncode:
+            return "닿지 못함", "추적하는 카드가 아니다"
+        card = os.path.splitext(os.path.basename(path))[0]
+        models = load_models(root)
+        url = _card_git(root, "remote", "get-url", "origin").stdout.strip()
+        mine = {"상태": "진행", "돈기계": device}
+        if models.get("_handoff") == "local" or not url:
+            refs = _card_git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split()
+            base = base_branch(refs)
+            if base is None:
+                return "닿지 못함", "기준 가지가 없다"
+            shown = _card_git(root, "show", "refs/heads/%s:%s" % (base, rel))
+            remote = _head_map(shown.stdout) if shown.returncode == 0 else None
+            if remote is None:
+                return "닿지 못함", "기준 가지에 이 카드가 없다"
+            kind, why = _claim_judge(remote, device)
+            if kind != "선점함":
+                return kind, why
+            mine["갱신"] = dt.date.today().isoformat()
+            got, why, _ = _push_local(root, rel, card, mine)
+            return ("선점함", "") if got == "원격 없음" else ("닿지 못함", why or "기준 가지에 쓰지 못함")
+        env = dict(os.environ)
+        account = models.get("_githubAccount")
+        if account:
+            token = gh_token(account)
+            if not token:
+                return "닿지 못함", "GitHub 계정 %s 의 토큰을 얻지 못함" % account
+            env["GH_TOKEN"] = token
+        why = ""
+        for _ in range(CARD_PUSH_TRIES):
+            base, tip, err = _remote_tip(root, url, env)
+            if err:
+                return "닿지 못함", err
+            shown = _card_git(root, "show", "%s:%s" % (tip, rel))
+            remote = _head_map(shown.stdout) if shown.returncode == 0 else None
+            if remote is None:
+                return "닿지 못함", "원격 기준 가지에 이 카드가 없다"
+            kind, why = _claim_judge(remote, device)
+            if kind != "선점함":
+                return kind, why
+            values = dict(mine, 갱신=max(dt.date.today().isoformat(), remote.get("갱신", "")))
+            made = _make_commit(root, rel, tip, shown.stdout, values, card)
+            if not made:
+                return "닿지 못함", "커밋을 만들지 못함"
+            res = _card_git(root, "push", url, "%s:refs/heads/%s" % (made[0], base), env=env, timeout=CARD_GIT_TIMEOUT)
+            if res.returncode == 0:
+                return "선점함", ""
+            why = (res.stderr.strip().splitlines() or ["올리지 못함"])[-1]
+            if "[rejected]" not in res.stderr and "remote rejected" not in res.stderr:
+                return "닿지 못함", why
+            if "remote rejected" in res.stderr:
+                # 동시에 올린 쪽이 가지 잠금에서 지면 `remote rejected (failed to update ref)` 가 온다 — 원격 끝이 움직였으면 다시 판정한다
+                _, moved, err = _remote_tip(root, url, env)
+                if err or moved == tip:
+                    return "닿지 못함", why           # 훅·권한 거부처럼 원격이 그대로면 다시 읽어도 같다
+        return "닿지 못함", "원격이 계속 움직여 %d번 밀림: %s" % (CARD_PUSH_TRIES, why)
+    except Exception as err:        # noqa: BLE001 — 선점이 실패해도 배차는 지금처럼 띄운다
+        return "닿지 못함", str(err)
+
+
 def in_mirror(path):
     """카드 경로가 배차 거울 뿌리(`MIRROR_DIR`) 아래인가. 사람의 작업 사본은 어떤 모양이든 아니다."""
     if not MIRROR_DIR:

@@ -147,6 +147,17 @@ def claim(project_path, card_file):
     return runner.claim_mark(HANDED_DIR, project_path, card_file)
 
 
+def claim_origin(name, project_path, card, device):
+    """새 대기 카드를 러너에 넘기기 전에 원격 카드를 `진행`·이 기기로 먼저 올린다. 띄워도 되면 True.
+    원격에서 다른 기기가 이미 집었으면 넘김 표지를 풀고 한 줄을 남기고 False. 원격에 닿지 못하면 지금처럼 True."""
+    kind, why = runner.claim_remote(card["path"], this_machine() or device)
+    if kind != "남이 집음":
+        return True
+    release(project_path, card["file"])
+    print("선점 못 함 — %s/%s: %s" % (name, card["file"], why))
+    return False
+
+
 def mark_runner(project_path, card_file, pid):
     """넘김 표지의 주인을 띄운 러너로 바꾼다 — 배차가 죽어도 러너가 도는 동안 표지가 산다."""
     if HANDED_DIR:
@@ -1685,6 +1696,9 @@ class _Resident:
         if not claim(path, card["file"]):
             self.skipwheel.add(key)        # 다른 배차가 넘겨 도는 카드다 — 띄우지 않는다
             return True
+        if not again and not claim_origin(name, path, card, device):
+            self.skipwheel.add(key)        # 원격에서 다른 기기가 먼저 집었다 — 띄우지 않는다
+            return True
         if again:
             n = _count(card) + 1
             if not _set_head(card["path"], 재인계=n):
@@ -1851,6 +1865,9 @@ def main(argv=None, wheels=None):
             return
         if not claim(path, card["file"]):
             handed.add(_key(name, card))  # 다른 배차가 넘겨 도는 카드다 — 이번 배차는 다시 보지 않는다
+            return
+        if not again and not claim_origin(name, path, card, devices.get(name, "")):
+            handed.add(_key(name, card))  # 원격에서 다른 기기가 먼저 집었다 — 이번 배차는 다시 보지 않는다
             return
         if again:
             n = _count(card) + 1     # 띄우기 전에 올린다 — 못 쓰면 상한이 안 먹으므로 띄우지 않는다

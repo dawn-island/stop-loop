@@ -4061,6 +4061,13 @@ def 러너가_멈춤(c):
     return c["상태"] == "보류" and c.get("단계", "").strip() != ""
 
 
+def 보류_화면이름(c):
+    """카드 줄에 보이는 상태 이름 — 보류는 러너가 멈춘 것은 「멈춤」, 일부러 미룬 것은 「미룸」. 다른 상태는 그대로."""
+    if c["상태"] != "보류":
+        return c["상태"]
+    return "멈춤" if 러너가_멈춤(c) else "미룸"
+
+
 이어받기_종류 = ("일시적 실패", "시간 초과")   # 「이어받기」 단추를 붙이는 멈춘종류 — `runner.AUTO_RESUME_KINDS` 의 사본(같은지는 bin/test_stop_less.py 가 본다)
 
 
@@ -4111,9 +4118,7 @@ def home_numbers(rows, today, 병합=None):
     wait = [ref(r, c) for r, c in 고름["대기"]]
     stop = [ref(r, c) for r, c, _ in 고름["멈춤"]]
     remote = sum(c.get("출처") == "원격" and not c.get("이기기돌림") for _, c in 고름["진행"])     # 출처는 거울에서 온 카드면 늘 원격이다 — 다른 기기 카드는 이 기기가 돌리는 카드를 뺀 것
-    hold = sum(g == "러너가 멈춤" for _, _, g in 고름["멈춤"])
-    alarm = sum(len({a["file"] for a in r.get("경보") or []}) for r in rows)
-    over = sum(len(r.get("예상 넘김") or []) for r in rows)
+    over = sum(g == "예상 넘김" for _, _, g in 고름["멈춤"])     # 설명의 두 수는 카드 한 장 한 갈래에서 센다 — 합이 칸 수와 같다
     if 병합 is None:
         수, 설명 = "—", "원격 저장소를 아직 못 읽음"
     elif 병합.get("없음"):
@@ -4121,6 +4126,7 @@ def home_numbers(rows, today, 병합=None):
     else:
         수 = 병합["자동"] + 병합["사람"]
         설명 = "자동 병합 %d · 사람 병합 %d" % (병합["자동"], 병합["사람"]) + (" · 원격 모름 %d곳" % 병합["모름"] if 병합["모름"] else "")
+        설명 += " · 이번 주 월요일부터의 병합 커밋 수"
         설명 += " · " + 병합["계산"] if 병합.get("계산") else ""
     고리 = lambda 보기: "/cards?보기=" + urllib.parse.quote(보기)  # noqa: E731
     연결 = sum(any(x.startswith("연결 확인") for x in r.get("원격") or []) for r in rows)
@@ -4130,7 +4136,7 @@ def home_numbers(rows, today, 병합=None):
         {"이름": "진행 중", "수": len(run), "설명": "이 중 %d장 다른 기기" % remote, "카드": run, "위험": False, "고리": 고리("진행")},
         {"이름": "대기", "수": len(wait), "설명": "프로젝트 %d곳" % len({x[0] for x in wait}), "카드": wait, "위험": False, "고리": 고리("대기")},
         {"이름": "이번 주 완료", "수": 수, "설명": 설명, "카드": [], "위험": False, "고리": 고리("병합")},
-        {"이름": "손볼 것", "수": len(stop), "설명": "멈춘 실행 %d · 예상 초과 %d" % (hold + alarm, over) + (" · 연결 확인 %d곳" % 연결 if 연결 else ""),
+        {"이름": "손볼 것", "수": len(stop), "설명": "멈춘 실행 %d · 예상 초과 %d" % (len(stop) - over, over) + (" · 연결 확인 %d곳" % 연결 if 연결 else ""),
          "카드": stop, "위험": len(stop) >= 1, "고리": 고리("멈춤"),
          "글줄": ['기기 이름 없음 — %s 의 목록 파일에 "이 기계" 넣기' % h for h in 호스트들]}]
 
@@ -4635,7 +4641,7 @@ def week_merges(items, today):
 def _배지_색(상태):
     if 상태.startswith("보류"):
         return "ochre"
-    return {"완료": "teal", "완료 선언 대기": "teal", "멈춤": "orange", "읽지 못함": "orange", "진행": "blue", "검토": "blue", "대기": "blue"}.get(상태, "gray")
+    return {"완료": "teal", "완료 선언 대기": "teal", "멈춤": "orange", "미룸": "ochre", "읽지 못함": "orange", "진행": "blue", "검토": "blue", "대기": "blue"}.get(상태, "gray")
 
 
 카드_보기 = ("진행", "대기", "병합", "멈춤", "보류")
@@ -4667,14 +4673,14 @@ def 카드_목록(rows, 보기, 병합줄, now):
         else:
             글 = _한줄(r.get("카드") or [], c, {}, now)[0]
         더(갈래[0] if 갈래 else r["name"],
-           {"프로젝트": r["name"], "상태": c["상태"], "제목": c["title"], "까닭": 글, "때": c["갱신"],
+           {"프로젝트": r["name"], "상태": 보류_화면이름(c), "제목": c["title"], "까닭": 글, "때": c["갱신"],
             "기계": c.get("도는 기계") or c.get("돈기계") or c.get("기기") or "—", "href": _주소(r["name"]) + urllib.parse.quote(c["file"])})
     순서 = ("러너가 멈춤", "경보", "예상 넘김")
     이름들 = [k for k in 순서 if k in 묶음] if 보기 == "멈춤" else list(묶음)
     return [{"이름": k, "줄": 묶음[k]} for k in 이름들]
 
 
-_보기_제목 = {"진행": "진행 중인 카드", "대기": "대기 중인 카드", "병합": "이번 주 완료", "멈춤": "손볼 것", "보류": "보류"}
+_보기_제목 = {"진행": "진행 중인 카드", "대기": "대기 중인 카드", "병합": "이번 주 완료", "멈춤": "손볼 것", "보류": "미룸"}
 
 
 def render_cards(보기, 묶음들, 덧=()):
@@ -5354,7 +5360,7 @@ def render_todo(rows, turns, 오류, 처리=(), now=None, 프로젝트="", tab="
            esc("대기로 올릴 후보 %d건" % len(후보))]
     미룸 = sum(1 for r, _ in _칸_고름(rows)["보류"] if not 프로젝트 or r["name"] == 프로젝트)
     if 미룸:                                             # 일부러 미룬 보류는 정할 것이 아니다 — 보류 보기에서 본다
-        sub.append('<a href="/cards?보기=%s">일부러 미룬 보류 %d장은 따로 보기</a>' % (urllib.parse.quote("보류"), 미룸))
+        sub.append('<a href="/cards?보기=%s">미룸 %d장은 따로 보기</a>' % (urllib.parse.quote("보류"), 미룸))
     if 프로젝트:
         sub.insert(0, '%s 몫만 보는 중 · <a href="/todo">모든 프로젝트</a>' % esc(프로젝트))
     sub = " · ".join(sub)
@@ -6288,7 +6294,7 @@ def render_signals(qs, 결과, 까닭, 낡음=None):
         infos = [i for r in 결과 for i in r["카드정보"].values()]
         m = signals_지표(infos, sum(r["앞비용"] for r in 결과))
         타일 = [("비용", m["비용"], "앞 기간보다 " + m["차이"]), ("카드당 중앙값", m["중앙"], "S %s · M %s" % (m["S"], m["M"])),
-              ("반려 없이 통과", m["통과"], m["통과수"]), ("자동 병합", m["자동"], m["자동수"])]
+              ("반려 없이 통과", m["통과"], m["통과수"]), ("자동 병합", m["자동"], m["자동수"] if m["자동수"] == "—" else m["자동수"] + " · 기간 안에 갱신된 병합 카드 수 — 커밋 수가 아니다")]
         parts.append('<section aria-label="요약" class="tiles sg-k">%s</section>' % "".join(
             '<div class="tile"><div class="lb">%s</div><div class="v">%s</div><div class="sub">%s</div></div>' % tuple(esc(x) for x in t)
             for t in 타일))
@@ -7072,7 +7078,7 @@ def render_retro(qs, 자료, 까닭, 낡음=None):
                  '<div class="sub">직전 기간 <span data-k="앞:%s">%s</span></div></div>' % (esc(이름), 열쇠, esc(값), 부, 열쇠, esc(앞값)))
     칸1.append("</div>")
     if m["손커밋표본"][1]:
-        칸1.append('<p class="rt-sub">손으로 고친 커밋: 병합된 카드만 센다(%d장 중 %d장)</p>' % (m["손커밋표본"][1], m["손커밋표본"][0]))
+        칸1.append('<p class="rt-sub">손으로 고친 커밋: 카드 %d장 가운데 병합된 %d장만 센다</p>' % (m["손커밋표본"][1], m["손커밋표본"][0]))
     # 2. 단계별 표
     열 = (("반려율", "반려율"), ("평균", "평균 시간"), ("예상대비", "예상 대비"), ("이어받기", "이어받기"), ("헛돎", "헛도는 회차"))
     칸2 = ""
